@@ -126,7 +126,8 @@ press changes the station as usual. Skipping is off in RADIO mode.
 - Up to 24 stations of your own. Going by its code, the game could take 127
   stations in total, including its own. 24 is how many icons fit into the
   image the mod adds. With many more, changing stations in the car would also
-  take very long.
+  take very long, and the 500 songs would be spread thin: 96 stations would
+  get about 5 songs each.
 - The save remembers up to 16 stations you switched off in the phone. The
   others are back on after loading.
 - Opus files need a codec installed in Windows.
