@@ -1,0 +1,11 @@
+build/
+dist/
+examples/*.vpp_pc
+__pycache__/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.log
+backup_*/
