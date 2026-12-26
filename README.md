@@ -21,7 +21,7 @@ Mixtape, and folders can become radio stations of their own.
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
   (`dinput8.dll` in the game folder).
 - [SRTT Packfile Loader](https://github.com/MadeOfPuddin/SRTT-PackfileLoader)
-  1.0.0 or newer. It loads `mods\UserTrackPlayer.vpp_pc`.
+  1.0.1 or newer. It loads `mods\UserTrackPlayer.vpp_pc`.
 - [SRTT Limit Adjuster](https://github.com/MadeOfPuddin/SRTT-LimitAdjuster)
   1.0.1 or newer. It makes room for the songs and the station icons. Without
   it, the Packfile Loader leaves the mod out.
