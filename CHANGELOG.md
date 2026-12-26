@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 (2026-12-26)
+
+- The USER STATIONS setting shows the right value, and "Restore defaults"
+  resets it, when another mod changes the Gameplay menu too (for example
+  SuperUI, together with the SRTT Packfile Loader 1.0.1).
+
 ## 1.0.0 (2026-12-25)
 
 First public release.

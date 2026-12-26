@@ -87,7 +87,7 @@
 #include <random>
 #include <unordered_map>
 
-#define USERTRACKPLAYER_VERSION "1.0.0"
+#define USERTRACKPLAYER_VERSION "1.0.1"
 
 static const int SLOTS = 500;               // = the slot sounds in the pack
 static const int STATION_ID = 99;           // Mixtape station id of USER TRACKS (game ids are 1..n)
