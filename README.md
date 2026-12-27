@@ -1,14 +1,14 @@
 # SRTT User Track Player
 
 Your own music in **Saints Row: The Third** (Steam or GOG, DX10/DX11 mode),
-like the user tracks in the GTA games. Your songs show up in the phone's
+like the user tracks in the GTA games. Your tracks show up in the phone's
 Mixtape, and folders can become radio stations of their own.
 
 - Plays MP3, M4A/AAC, WMA, FLAC, WAV and Ogg Vorbis. Nothing has to be
   converted.
-- The songs run through the game's own radio, so volume, pausing and the
-  Mixtape playlist work as with the game's songs.
-- Up to 24 custom radio stations with their own name, genre and icon.
+- The tracks run through the game's own radio, so volume, pausing and the
+  Mixtape playlist work as with the game's tracks.
+- Up to 100 custom radio stations with their own name, genre and icon.
 - Plays in order, shuffled, or as radio with the game's adverts and newscasts.
 - Skip to the next or previous track by holding the radio key.
 - No game file is changed.
@@ -21,9 +21,9 @@ Mixtape, and folders can become radio stations of their own.
 - [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
   (`dinput8.dll` in the game folder).
 - [SRTT Packfile Loader](https://github.com/MadeOfPuddin/SRTT-PackfileLoader)
-  1.0.1 or newer. It loads `mods\UserTrackPlayer.vpp_pc`.
+  1.0.2 or newer. It loads `mods\UserTrackPlayer.vpp_pc`.
 - [SRTT Limit Adjuster](https://github.com/MadeOfPuddin/SRTT-LimitAdjuster)
-  1.0.1 or newer. It makes room for the songs and the station icons. Without
+  1.0.1 or newer. It makes room for the tracks and the station icons. Without
   it, the Packfile Loader leaves the mod out.
 
 ## Installation
@@ -36,8 +36,14 @@ Mixtape, and folders can become radio stations of their own.
    `UserTrackPlayer.ini`.
 
 `UserTrackPlayer.asi` can also be in the ASI loader's `scripts\` or `plugins\`
-folder. Its ini, log and lists are written next to it. The `.vpp_pc` always
+folder. Its ini and log are written next to it, its lists into a folder named
+`UserTrackPlayer` there. The `.vpp_pc` always
 goes into `<game>\mods\`.
+
+**Updating the mod:** copy in both of its files again. The menus don't work right
+when the two are from different versions. Keep the ini and the lists: the first
+start moves lists of an older version into the `UserTrackPlayer` folder. As
+always, no game file is changed.
 
 ## Adding music
 
@@ -50,8 +56,10 @@ Subfolders are included, and so are shortcuts to files or folders, so your
 music can stay where it is. The `Folders` line in the ini can name other
 folders.
 
-The songs are in the phone's Mixtape under **USER TRACKS**, the last entry of
-the station list. Add them to your playlist like the game's songs.
+The tracks are in the phone's Mixtape under **USER TRACKS**, the last entry of
+the station list. Add them to your playlist like the game's tracks. A station
+with more than 200 tracks opens as a list of groups of 100 tracks. **Page Up** and
+**Page Down** (L1 / R1 or LB / RB on a controller) jump a page.
 
 The folders are read when the game starts. To read them again while playing,
 press **R** (keyboard) or **Y** (controller) in the phone's radio station menu
@@ -82,11 +90,22 @@ Every line is optional:
   as the icon.
 - `Order`: `sequential`, `shuffle` or `radio`, for this station only.
 
-There is room for 24 stations. A station shows up once its folder has at least
-one song. Shortcuts to songs or folders work here too. A song can only be in
-one place: a song in a station isn't in another station or under USER TRACKS
-as well. If you have more than 24 station folders, the songs of the others stay
-under USER TRACKS.
+There is room for 100 stations. They come after the game's stations and those of
+other mods. A station shows up once its folder has at least one track. You can
+also add stations while playing: read the folders again, no restart needed.
+Shortcuts to tracks or folders work here too. A track can only be in one place: a
+track in a station isn't in another station or under USER TRACKS as well. If you
+have more than 100 station folders, the tracks of the others stay under USER
+TRACKS.
+
+If new stations show NEW STATION as their icon, restart the game once.
+
+With more than three rows, the phone's station menu has a scroll bar. It also
+scrolls with the mouse wheel.
+
+You can switch your stations off in the phone, like the game's. That counts for
+all your saves and is kept in `UserTrackPlayer\switched_off.txt`. A station whose
+folder you rename or move counts as a new one and is on again.
 
 ## Play order
 
@@ -111,38 +130,42 @@ press changes the station as usual. Skipping is off in RADIO mode.
 | Setting | Default | |
 |---|---|---|
 | `Folders` | the two above | Music folders, separated by `;` |
-| `VolumeDb` | 0 | Volume of your songs in dB, for example -3 |
+| `VolumeDb` | 0 | Volume of your tracks in dB, for example -3 |
 | `PreviewSeconds`, `PreviewStartPercent` | 30, 33 | Length and start of the preview in the Mixtape |
 | `TrackOrder` | `path` | List order: `path`, `file` or `name` |
 | `StationOrder` | `shuffle` | Same as USER STATIONS in the game |
 | `SkipHoldMs` | 400 | How long to hold the key to skip |
-| `SkipMessage`, `SkipPopup` | 1 | Song name and station logo on the HUD after a skip |
+| `SkipMessage`, `SkipPopup` | 1 | Track name and station logo on the HUD after a skip |
 | `StationIcons` | 1 | Draw the icons of your stations |
 | `NoDuckWhenVoiceMuted` | 1 | With the Voice volume at 0, voices no longer turn the radio down |
 
 ## Known limitations
 
-- Up to 500 songs.
-- Up to 24 stations of your own. Going by its code, the game could take 127
-  stations in total, including its own. 24 is how many icons fit into the
-  image the mod adds. With many more, changing stations in the car would also
-  take very long, and the 500 songs would be spread thin: 96 stations would
-  get about 5 songs each.
-- The save remembers up to 16 stations you switched off in the phone. The
-  others are back on after loading.
+- Up to 10,000 tracks. The Mixtape playlist holds 512 of them: that is what the
+  game saves. Your own stations have no such limit.
+- The first start with a big collection takes a while: thousands of tracks can
+  take a minute or more. They show up bit by bit, a station once all its
+  tracks are read. After that, only new files are read, and the tracks known
+  already are there right away.
+- Up to 100 stations of your own. The game can take 127 stations in total, so
+  with many stations from other mods there is room for fewer. With that many,
+  changing stations in the car also takes long.
+- Cars in traffic pick a random station from those that are switched on, yours
+  included. With many stations of your own, most of them play your music.
 - Opus files need a codec installed in Windows.
 - The game's font has only plain capital letters, so accents are dropped and
-  other characters become `?`.
-- After you delete a song, it leaves the playlist the next time you close the
+  other characters become `?`. Square and curly brackets become round ones, as
+  the game takes them for formatting codes.
+- After you delete a track, it leaves the playlist the next time you close the
   Mixtape. Until then the radio plays a second of silence in its place.
 - Mods that add or remove other radio stations can mix up the saved Mixtape
   playlist. Check it after changing such mods.
-- Keep `UserTrackPlayer_slots.txt`. It holds the place of each song, which
+- Keep `UserTrackPlayer\slots.txt`. It holds the place of each track, which
   the saved playlist depends on.
 
 ## Troubleshooting
 
-Look at `UserTrackPlayer.log`, next to the `.asi`. It lists the songs and
+Look at `UserTrackPlayer.log`, next to the `.asi`. It lists the tracks and
 stations found, with their full paths. You may want to remove your Windows user
 name from it before you post it.
 
@@ -151,15 +174,18 @@ name from it before you post it.
 | No log at all | The ASI loader didn't load the plugin. Check `dinput8.dll` in the game folder. |
 | `not SaintsRowTheThird_DX11.exe` | The game runs in DX9 mode. |
 | `nothing patched` | Another build of the game, or another plugin changes the same code. The lines above say where. |
-| `only ... of 500 slots registered` | The Limit Adjuster is missing. |
+| `only ... of 10000 slots registered` | The Limit Adjuster is missing. |
 | No USER TRACKS in the Mixtape, or no sound | `UserTrackPlayer.vpp_pc` isn't in `mods`, or the Packfile Loader or the Limit Adjuster is missing. See `PackfileLoader.log`: `LEFT OUT` means the Limit Adjuster is missing. |
-| A station doesn't show up | Its folder has no songs, or they are all in another station already. The log lists each station with its number of songs. |
+| A track is missing | The log names every file, folder and shortcut that was left out (`skipped`), with the reason. |
+| A big station shows no tracks in the Mixtape | `UserTrackPlayer.asi` and `UserTrackPlayer.vpp_pc` are from different versions. |
+| New stations show NEW STATION as their icon | Many stations were added while playing. Restart the game once. |
+| A station doesn't show up | Its folder has no tracks, or they are all in another station already. The log lists each station with its number of tracks. |
 
 ## Uninstalling
 
-Take your songs out of the Mixtape playlist and save. Then delete
-`UserTrackPlayer.asi`, the files next to it whose names start with
-`UserTrackPlayer`, and `mods\UserTrackPlayer.vpp_pc`. Your music files are
+Take your tracks out of the Mixtape playlist and save. Then delete
+`UserTrackPlayer.asi`, the files and the folder next to it whose names start
+with `UserTrackPlayer`, and `mods\UserTrackPlayer.vpp_pc`. Your music files are
 never changed.
 
 ## Building from source
@@ -173,10 +199,10 @@ build.bat selftest       -> also build\uttest.exe (offline checks)
 python make_release.py   -> builds, then dist\SRTT-UserTrackPlayer_v<version>\ and its .zip
 ```
 
-`pack\UserTrackPlayer.vpp_pc` is included ready-made. It holds the 500 sound
-slots the plugin fills, the station tables, an empty image for the station
-icons and the edited menu scripts. How it
-all works is described in the header comments of `src\*.cpp`.
+`pack\UserTrackPlayer.vpp_pc` is included ready-made. It holds 500 sounds,
+which the plugin lends to the tracks that play, an empty image for the station
+icons and the edited menu scripts. The plugin makes the stations themselves in
+memory. How it all works is described in the header comments of `src\*.cpp`.
 
 ## License
 

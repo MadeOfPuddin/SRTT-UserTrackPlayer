@@ -5,6 +5,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <propvarutil.h>
+#include <shlwapi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -53,6 +54,33 @@ static void ToStereo(const int16_t* in, size_t frames, int ch, int16_t* out)
 }
 
 // ---- Media Foundation -------------------------------------------------------------------------
+static HRESULT OpenReader(const std::wstring& path, IMFSourceReader** r)
+{
+    std::wstring full = LongPath(path);
+    if (full == path) return MFCreateSourceReaderFromURL(path.c_str(), nullptr, r);
+    // a URL takes no path this long: open the file ourselves
+    IMFByteStream* b = nullptr;
+    HRESULT hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, full.c_str(), &b);
+    if (FAILED(hr))
+    {
+        IStream* s = nullptr;
+        hr = SHCreateStreamOnFileEx(full.c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &s);
+        if (FAILED(hr)) return hr;
+        hr = MFCreateMFByteStreamOnStream(s, &b);
+        s->Release();
+        if (FAILED(hr)) return hr;
+    }
+    IMFAttributes* a = nullptr;   // the name's extension helps Windows to find the format
+    if (SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&a))))
+    {
+        a->SetString(MF_BYTESTREAM_ORIGIN_NAME, path.substr(path.find_last_of(L"\\/") + 1).c_str());
+        a->Release();
+    }
+    hr = MFCreateSourceReaderFromByteStream(b, nullptr, r);
+    b->Release();
+    return hr;
+}
+
 class MfDecoder : public Decoder
 {
 public:
@@ -61,7 +89,7 @@ public:
     {
         if (!MediaStartup()) { err = "Media Foundation unavailable"; return false; }
         path_ = path;
-        HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &r_);
+        HRESULT hr = OpenReader(path, &r_);
         if (FAILED(hr)) { err = Hr("open", hr); return false; }
         r_->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
         hr = r_->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
@@ -183,7 +211,7 @@ public:
     ~VorbisDecoder() { if (v_) stb_vorbis_close(v_); }
     bool Open(const std::wstring& path, std::string& err)
     {
-        FILE* f = _wfopen(path.c_str(), L"rb");
+        FILE* f = _wfopen(LongPath(path).c_str(), L"rb");
         if (!f) { err = "can't open"; return false; }
         int e = 0;
         v_ = stb_vorbis_open_file(f, 1, &e, nullptr);
@@ -251,7 +279,7 @@ static Decoder* Fit(Decoder* d)
 
 static bool IsOgg(const std::wstring& path)
 {
-    FILE* f = _wfopen(path.c_str(), L"rb");
+    FILE* f = _wfopen(LongPath(path).c_str(), L"rb");
     if (!f) return false;
     char m[4] = {};
     bool ogg = fread(m, 1, 4, f) == 4 && !memcmp(m, "OggS", 4);
@@ -279,29 +307,57 @@ Decoder* OpenDecoder(const std::wstring& path, std::string& err)
 }
 
 // ---- MP3 frame walk -----------------------------------------------------------------------------
+// a file read through a window: long recordings are hundreds of MB, too much for the game's address space
+struct Window
+{
+    HANDLE h;
+    size_t size, from = 0;
+    std::vector<uint8_t> b;
+    Window(HANDLE file, size_t n) : h(file), size(n) {}
+    ~Window() { CloseHandle(h); }
+    const uint8_t* At(size_t p, size_t n)   // nullptr past the end
+    {
+        if (p > size || n > size - p) return nullptr;
+        if (p < from || p + n > from + b.size())
+        {
+            from = p > 0x4000 ? p - 0x4000 : 0;   // the search for the first frame steps back a few frames
+            b.resize(std::min<size_t>(0x40000, size - from));
+            LARGE_INTEGER at; at.QuadPart = (LONGLONG)from;
+            DWORD got = 0;
+            if (!SetFilePointerEx(h, at, nullptr, FILE_BEGIN) || !ReadFile(h, b.data(), (DWORD)b.size(), &got, nullptr) || got != b.size())
+            {
+                b.clear();
+                return nullptr;
+            }
+        }
+        return &b[p - from];
+    }
+};
+
 uint64_t Mp3Frames(const std::wstring& path, uint32_t* rateOut)
 {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(LongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER sz; GetFileSizeEx(h, &sz);
     if (sz.QuadPart > 1024LL * 1024 * 1024) { CloseHandle(h); return 0; }
-    std::vector<uint8_t> d((size_t)sz.QuadPart);
-    DWORD got = 0;
-    bool ok = ReadFile(h, d.data(), (DWORD)d.size(), &got, nullptr) && got == d.size();
-    CloseHandle(h);
-    if (!ok) return 0;
+    Window d(h, (size_t)sz.QuadPart);
     size_t p = 0;
-    while (p + 10 <= d.size() && !memcmp(&d[p], "ID3", 3))      // ID3v2 tags (possibly several)
-        p += 10 + ((d[p + 6] & 0x7f) << 21 | (d[p + 7] & 0x7f) << 14 | (d[p + 8] & 0x7f) << 7 | (d[p + 9] & 0x7f)) + ((d[p + 5] & 0x10) ? 10 : 0);
-    size_t end = d.size();
-    if (end >= 128 && !memcmp(&d[end - 128], "TAG", 3)) end -= 128;
+    while (const uint8_t* t = d.At(p, 10))                      // ID3v2 tags (possibly several)
+    {
+        if (memcmp(t, "ID3", 3)) break;
+        p += 10 + ((t[6] & 0x7f) << 21 | (t[7] & 0x7f) << 14 | (t[8] & 0x7f) << 7 | (t[9] & 0x7f)) + ((t[5] & 0x10) ? 10 : 0);
+    }
+    size_t end = d.size;
+    if (end >= 128)
+        if (const uint8_t* t = d.At(end - 128, 3)) if (!memcmp(t, "TAG", 3)) end -= 128;
     static const int br[2][3][16] = {
         {{0,32,64,96,128,160,192,224,256,288,320,352,384,416,448,0},{0,32,48,56,64,80,96,112,128,160,192,224,256,320,384,0},{0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0}},
         {{0,32,48,56,64,80,96,112,128,144,160,176,192,224,256,0},{0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0},{0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0}}};
     static const int sr[3][3] = {{44100, 48000, 32000}, {22050, 24000, 16000}, {11025, 12000, 8000}};
     auto frameAt = [&](size_t q, int& len, int& samples, int& rate) -> bool {
-        if (q + 4 > end || d[q] != 0xFF || (d[q + 1] & 0xE0) != 0xE0) return false;
-        int ver = (d[q + 1] >> 3) & 3, layer = (d[q + 1] >> 1) & 3, bri = d[q + 2] >> 4, sri = (d[q + 2] >> 2) & 3, pad = (d[q + 2] >> 1) & 1;
+        const uint8_t* b = q + 4 <= end ? d.At(q, 4) : nullptr;
+        if (!b || b[0] != 0xFF || (b[1] & 0xE0) != 0xE0) return false;
+        int ver = (b[1] >> 3) & 3, layer = (b[1] >> 1) & 3, bri = b[2] >> 4, sri = (b[2] >> 2) & 3, pad = (b[2] >> 1) & 1;
         if (ver == 1 || layer == 0 || bri == 0 || bri == 15 || sri == 3) return false;
         int v = ver == 3 ? 0 : ver == 2 ? 1 : 2, l = 3 - layer;   // l: 0 = layer I
         int kbps = br[v == 0 ? 0 : 1][l][bri];
@@ -332,7 +388,11 @@ uint64_t Mp3Frames(const std::wstring& path, uint32_t* rateOut)
         if (first)
         {
             for (size_t o = p + 4; o + 4 <= std::min(end, p + (size_t)len); o++)
-                if (!memcmp(&d[o], "Xing", 4) || !memcmp(&d[o], "Info", 4) || !memcmp(&d[o], "VBRI", 4)) { info = true; break; }
+            {
+                const uint8_t* b = d.At(o, 4);
+                if (!b) break;
+                if (!memcmp(b, "Xing", 4) || !memcmp(b, "Info", 4) || !memcmp(b, "VBRI", 4)) { info = true; break; }
+            }
             first = false;
         }
         if (!info) total += samples;
@@ -375,7 +435,7 @@ VirtualWem::~VirtualWem() { delete dec_; }
 std::string VirtualWem::Describe() const
 {
     char b[96];
-    sprintf(b, "%s%s, %u Hz, %.1f s from %.1f s", hasTrack_ ? "" : "silence", preview_ ? "preview" : "song",
+    sprintf(b, "%s%s, %u Hz, %.1f s from %.1f s", hasTrack_ ? "" : "silence", preview_ ? "preview" : "track",
             rate_, dataFrames_ / (double)rate_, start_ / (double)rate_);
     return (hasTrack_ ? Narrow(track_.path) + ": " : std::string()) + b;
 }

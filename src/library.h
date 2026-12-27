@@ -3,6 +3,7 @@
 // the probe cache and the persistent file -> slot assignment. No game code here (shared with
 // the offline test tool uttest.exe).
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -69,17 +70,27 @@ struct LibraryConfig
     std::vector<std::wstring> folders;   // scanned recursively, .lnk shortcuts followed
     std::wstring indexPath;              // probe cache
     std::wstring slotsPath;              // slot map
-    int slots = 0;                       // slot count of the mod pack
+    int slots = 0;                       // how many songs there is room for
     std::wstring stationsPath;           // station slot map
-    int stationSlots = 0;                // station slots of the mod pack
+    int stationSlots = 0;                // how many stations there can be
+    std::atomic<int>* read = nullptr;    // progress while new files are read: files done ...
+    std::atomic<int>* toRead = nullptr;  // ... of this many
     int order = 0;                       // track list order: 0 path, 1 file name, 2 shown label
 };
 
 // Scan, probe (using/refreshing the cache), assign slots (persistent; see library.cpp).
 // out = playable tracks that got a slot, sorted by cfg.order (natural order: "2" before "10").
+// early: called while new files are read (many take a while), with the tracks known from the last time and then every
+// two seconds with those read so far; not called when there is nothing to read.
+typedef std::function<void(std::vector<LibraryTrack>&, std::vector<LibraryStation>&)> EarlyFn;
 void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std::vector<LibraryStation>& stations,
-                  const LogFn& log);
+                  const LogFn& log, const EarlyFn& early = nullptr);
+int HighestStationSlot(const std::wstring& stationsPath);   // of the last time, 0 = none
+std::vector<std::wstring> ReadFolderList(const std::wstring& path);   // one folder per line, # = comment
+bool WriteFolderList(const std::wstring& path, const char* comment, const std::vector<std::wstring>& folders);
 std::string GameText(const std::string& utf8);   // upper-case ASCII as the game shows it
 
 std::string Narrow(const std::wstring& w);  // UTF-8
 std::wstring Widen(const std::string& s);   // from UTF-8
+// The form of a full path for file functions: from about 248 characters on they need the \\?\ prefix.
+std::wstring LongPath(const std::wstring& path);

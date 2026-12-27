@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -47,21 +48,34 @@ static int Probe(int argc, wchar_t** argv)
     return bad;
 }
 
+static std::map<std::wstring, int> g_Early;   // path -> slot in the first call that had it
+static int g_Moved;
+
 static int Scan(int argc, wchar_t** argv)
 {
     LibraryConfig c;
     std::wstring dir = argv[2];
     c.indexPath = dir + L"\\UserTrackPlayer_index.txt";
     c.slotsPath = dir + L"\\UserTrackPlayer_slots.txt";
-    c.slots = 500;
+    c.slots = 10000;
     for (int i = 3; i < argc; i++) c.folders.push_back(argv[i]);
     c.stationsPath = dir + L"\\UserTrackPlayer_stations.txt";
     c.stationSlots = 24;
     std::vector<LibraryTrack> out;
     std::vector<LibraryStation> st;
     DWORD t0 = GetTickCount();
-    BuildLibrary(c, out, st, Print);
+    BuildLibrary(c, out, st, Print, [&](std::vector<LibraryTrack>& t, std::vector<LibraryStation>& s)
+    {
+        printf("early: %zu tracks, %zu stations in %lu ms\n", t.size(), s.size(), GetTickCount() - t0);
+        static int calls;
+        for (auto& x : t) if (!calls) printf("  early slot %d %s\n", x.slot, Narrow(x.info.path).c_str());
+        for (auto& x : t) { auto [it, isNew] = g_Early.emplace(x.info.path, x.slot); if (!isNew && it->second != x.slot) g_Moved++; }
+        calls++;
+        for (auto& x : s) if (calls == 1 || x.tracks) printf("  early station slot %d '%s' %d tracks\n", x.slot, x.name.c_str(), x.tracks);
+    });
     printf("%zu tracks, %zu stations in %lu ms\n", out.size(), st.size(), GetTickCount() - t0);
+    for (auto& x : out) { auto it = g_Early.find(x.info.path); if (it != g_Early.end() && it->second != x.slot) g_Moved++; }
+    printf("early tracks: %zu, slot changed later: %d\n", g_Early.size(), g_Moved);
     for (auto& t : out)
         printf("  slot %3d %7.2f s  station %-14s [%s | %s] %s\n", t.slot, t.info.DurationMs() / 1000.0,
                t.station >= 0 ? st[t.station].name.c_str() : "(USER TRACKS)", t.shown.artist.c_str(),

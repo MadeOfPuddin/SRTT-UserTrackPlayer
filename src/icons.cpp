@@ -2,6 +2,7 @@
 // w x h with its aspect kept, or the station name drawn with GDI when there is none.
 // Output: w * h pixels, BGRA bytes (0xAARRGGBB as uint32), straight alpha, transparent border.
 #include "icons.h"
+#include "library.h"
 #include <windows.h>
 #include <wincodec.h>
 #include <algorithm>
@@ -18,7 +19,7 @@ bool IconFromFile(const std::wstring& path, int w, int h, std::vector<uint32_t>&
     IWICFormatConverter* conv = nullptr;
     IWICBitmapScaler* sc = nullptr;
     UINT iw = 0, ih = 0;
-    if (SUCCEEDED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))
+    if (SUCCEEDED(f->CreateDecoderFromFilename(LongPath(path).c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))
         && SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&iw, &ih)) && iw && ih
         && SUCCEEDED(f->CreateFormatConverter(&conv))
         && SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))

@@ -3,7 +3,7 @@
 // Saints Row: The Third (SaintsRowTheThird_DX11.exe, no-ASLR retail build) -- GTA-style user
 // tracks: the player's own music files in the phone's Mixtape, as an extra station entry
 // "USER TRACKS". Loaded by the Ultimate ASI Loader. The mod pack
-// (UserTrackPlayer.vpp_pc) provides SLOTS fixed Wwise sounds, this ASI fills them:
+// (UserTrackPlayer.vpp_pc) provides SOUNDS fixed Wwise sounds, this ASI fills them:
 //
 // 1. Library (background thread from DllMain): scans the folders of UserTrackPlayer.ini,
 //    reads tags and lengths (probe cache), keeps every file in a fixed slot (slot map).
@@ -14,11 +14,20 @@
 //    indexes don't depend on the files -- and its song-extra pointer (+8, read without a null
 //    check by FUN_0055E5F0) set to a zeroed block. Lengths are filled in when the scan is done.
 //    The game's cue table (925 entries) has too little room: LimitAdjuster.asi is asked for more.
+//    There are far more songs than sounds (SLOTS / SOUNDS): a song borrows a sound when it starts. The
+//    cue's hash (+0) is only read there, as the value of the switch Radio_Songs: by FUN_0055E7D0 (radio,
+//    CALLs 0x0055ECFE / 0x0055EEFA) and FUN_0083D6F0 (Mixtape preview, Lua playlist_play_track). Both
+//    are wrapped: during the call the cue holds the hash of the borrowed sound. See section 11.
 // 3. Mixtape. The data responder "cell_playlist_populate" (FUN_0083D2B0, stored into the
 //    responder at 0x0083D6D6 as an immediate) is wrapped: after the game's rows it adds the
-//    station row ("SRTT_USER_TRACKS", id 99) or one row per track: artist ("" = no tag), title
-//    (or file name), cue index, 99, the cue's playlist position (+0xC), label. The patched
-//    cell_playlist.lua takes the 6th value as the list label. Playlist saving, My Radio
+//    station row ("SRTT_USER_TRACKS", id STATION_ID) or one row per track: artist ("" = no tag), title
+//    (or file name), cue index, STATION_ID, the cue's playlist position (+0xC), label. The patched
+//    cell_playlist.lua takes the 6th value as the list label. All scripts share one 8 MB heap
+//    (dlmalloc over 0x06187964), so the menu gets only the songs of the playlist at first (mode 1)
+//    and asks for the rest in parts: MODE_GROUPS + station = the groups of a station (label, number),
+//    MODE_PAGE + station * 1000 + group = the songs of one group, MODE_CUE + cue = one song, MODE_CUT + .. = a name cut
+//    to fit the screen.
+//    Playlist saving, My Radio
 //    playback and previews then go through the game's own code (cue -> RADIO_SONGS switch).
 // 4. Audio. Wwise asks the game's stream manager (audiolib_stream_manager) for media by id:
 //    IAkFileLocationResolver::Open(AkFileID) = vtable 0x012A439C [1] (FUN_004929D0), the
@@ -28,9 +37,12 @@
 //    the transfer's callback (cdecl callback(info, AK_Success)) like the game's own completion
 //    jobs do. Everything else goes to the game's functions.
 //
-// 5. Custom stations. The pack adds STATIONS station slots srtt_userstation_<n>
-//    (radio_stations.xtbl, before Newsbreaks; station tables with no songs). The library makes
-//    every folder holding a station.ini a station (library.h) and keeps it in a slot. On the
+// 5. Custom stations. The library makes every folder holding a station.ini a station (library.h) and keeps it in a
+//    slot, 1..STATIONS. Radio init builds the game's station list (array 0x047CCECC, count 0x047CCEDC, records of
+//    0x690 bytes) from its tables; at the end of it MakeStations puts the list into an array of this ASI with
+//    records for the slots behind all other stations: saved vehicles keep the number of their station, so
+//    those of the other stations must not depend on the custom ones. The count only covers what is needed and goes up while playing.
+//    The game's "next station" never reaches the last record, so that one is always unused. On the
 //    game thread (radio init, then the per-frame input wrapper when a scan changed something)
 //    each slot station gets its songs: +0x190 count, +0x194 cue indexes, +0x198 played flags
 //    point at this ASI's arrays, the queue is rebuilt (FUN_0055C4B0) and the Selectable flags
@@ -82,17 +94,23 @@
 #include <cstdarg>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
 #include <random>
 #include <unordered_map>
 
-#define USERTRACKPLAYER_VERSION "1.0.1"
+#define USERTRACKPLAYER_VERSION "1.1.0"
 
-static const int SLOTS = 500;               // = the slot sounds in the pack
-static const int STATION_ID = 99;           // Mixtape station id of USER TRACKS (game ids are 1..n)
+static const int SOUNDS = 500;              // = the slot sounds in the pack: songs that can be in use at once
+static const int SLOTS = 10000;             // songs; each has its own radio cue
+static const int MAX_CUES = 0x7FFF;         // the game keeps cue indexes as signed 16 bit (FUN_0055CC60 refuses negatives)
+static const int PAGE = 100;                // Mixtape: songs per group of a big station ...
+static const int PAGE_FROM = 200;           // ... and the size up to which a station is one list
+static const int STATION_ID = 200;          // Mixtape station id of USER TRACKS (game ids are 1..127)
 static const uint32_t EMPTY_SLOT_MS = 1000; // length of a slot without a file
-static const int STATIONS = 24;             // = the station tables in the pack (= ICON_SLOTS)
+static const int STATIONS = 100;            // custom stations at most (= ICON_SLOTS, the pack's image names)
+static const int RECORDS = 127;             // stations in all: the game's station number is a signed byte
 
 // ---- game addresses -----------------------------------------------------------------------------
 static const DWORD CALL_RADIO_INIT = 0x005D1EAC, FN_RADIO_INIT = 0x0055DFA0;  // the only CALL of radio init
@@ -118,6 +136,7 @@ static const DWORD STATION_SIZE = 0x690;
 static const DWORD FN_REBUILD_QUEUE = 0x0055C4B0;                     // cdecl (station)
 static const DWORD FN_STOP_PLAYING = 0x00485FB0;                      // cdecl (&playing id)
 static const DWORD FN_TIMER_SET = 0x00DA2320;                         // thiscall (timer, ms)
+static const DWORD FN_TUNE = 0x0055F010;                               // cdecl (handle lo, hi, station number) -> bool
 static const DWORD FN_STATION_OF = 0x0055D940;                        // cdecl (handle lo, hi, 0) -> station
 static const DWORD FN_PLAYER = 0x009D99C0;                            // cdecl () -> player
 static const DWORD CALL_RADIO_KEYS = 0x005B5EF8, FN_RADIO_KEYS = 0x005AC360;
@@ -136,7 +155,7 @@ static const DWORD CALL_NEWS_GATE = 0x0055EE28, FN_NEWS_GATE = 0x0055DF20;  // C
 static const DWORD NEWSBREAK_PENDING = 0x047CD6E8;                    // pending newsbreak switch value, 0 = none
 
 // ---- log / config ---------------------------------------------------------------------------------
-static wchar_t g_Dir[MAX_PATH];       // this plugin's folder: ini, log, index and slot files
+static wchar_t g_Dir[MAX_PATH];       // this plugin's folder: ini, log; its lists are in the subfolder UserTrackPlayer
 static wchar_t g_GameDir[MAX_PATH];   // the exe's folder = <game> (the .asi can also be in scripts\ or plugins\ )
 static std::mutex g_LogLock;
 
@@ -153,6 +172,7 @@ static void Log(const char* fmt, ...)
 }
 
 static ServeParams g_Serve;
+static std::wstring g_OffPath;       // list of switched-off station folders
 static DWORD g_SkipHoldMs = 400;
 static std::atomic<int> g_StationOrder{STATION_SHUFFLE};   // STATION_SHUFFLE / _SEQUENTIAL / _RADIO
 static bool g_StationIcons = true;
@@ -170,9 +190,9 @@ static const char* DEFAULT_INI =
     "[UserTracks]\r\n"
     "; folders, separated by ; -- <game> = the game folder, <documents> = your Documents folder\r\n"
     "Folders=<game>\\usertracks;<documents>\\Saints Row The Third\\User Music\r\n"
-    "; volume change for user tracks in dB (the game's songs already play 4 dB down; e.g. -3)\r\n"
+    "; volume change for your tracks in dB (the game's tracks already play 4 dB down; e.g. -3)\r\n"
     "VolumeDb=0\r\n"
-    "; Mixtape preview: length in seconds and where in the song it starts (percent)\r\n"
+    "; Mixtape preview: length in seconds and where in the track it starts (percent)\r\n"
     "PreviewSeconds=30\r\n"
     "PreviewStartPercent=33\r\n"
     "; custom stations: a folder holding a station.ini becomes a radio station (see README)\r\n"
@@ -187,7 +207,7 @@ static const char* DEFAULT_INI =
     "; custom stations: sequential, shuffle or radio (shuffled, with adverts and newscasts)\r\n"
     "; (= the game's Gameplay menu row USER STATIONS; a station.ini Order= line overrides it)\r\n"
     "StationOrder=shuffle\r\n"
-    "; 1 = show NEXT TRACK / PREVIOUS TRACK with the song's name on the HUD after a skip\r\n"
+    "; 1 = show NEXT TRACK / PREVIOUS TRACK with the track's name on the HUD after a skip\r\n"
     "SkipMessage=1\r\n"
     "; 1 = pop up the station logo with an animated arrow on the HUD after a skip\r\n"
     "SkipPopup=1\r\n"
@@ -211,6 +231,27 @@ static std::wstring Expand(std::wstring s)
     return a == std::wstring::npos ? L"" : s.substr(a, b - a + 1);
 }
 
+// A list of this plugin: UserTrackPlayer\<name>.txt. Up to 1.0.1 it was UserTrackPlayer_<name>.txt beside the plugin: moved
+// here once. When that doesn't work the old file stays in use, as saved playlists depend on the slots.
+static std::wstring ListFile(const wchar_t* name)
+{
+    auto exists = [](const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    std::wstring dir = std::wstring(g_Dir) + L"UserTrackPlayer", path = dir + L"\\" + name + L".txt",
+                 old = dir + L"_" + name + L".txt";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+    {
+        Log("couldn't create the folder %s, using %s", Narrow(dir).c_str(), Narrow(old).c_str());
+        return old;
+    }
+    if (!exists(old)) return path;
+    if (exists(path)) { Log("  %s isn't used any more: there is a newer one in the folder UserTrackPlayer", Narrow(old).c_str()); return path; }
+    if (MoveFileW(old.c_str(), path.c_str())) { Log("moved UserTrackPlayer_%s.txt to UserTrackPlayer\\%s.txt", Narrow(name).c_str(), Narrow(name).c_str()); return path; }
+    Log("couldn't move %s (error %u), using it where it is", Narrow(old).c_str(), GetLastError());
+    return old;
+}
+
 static void LoadConfig()
 {
     std::wstring ini = std::wstring(g_Dir) + L"UserTrackPlayer.ini";
@@ -227,11 +268,13 @@ static void LoadConfig()
     g_Serve.gainDb = num(L"VolumeDb", 0);
     g_Serve.previewSeconds = std::max(5.0, num(L"PreviewSeconds", 30));
     g_Serve.previewStartPercent = std::min(95.0, std::max(0.0, num(L"PreviewStartPercent", 33)));
-    g_LibCfg.indexPath = std::wstring(g_Dir) + L"UserTrackPlayer_index.txt";
-    g_LibCfg.slotsPath = std::wstring(g_Dir) + L"UserTrackPlayer_slots.txt";
+    g_LibCfg.indexPath = ListFile(L"index");
+    g_LibCfg.slotsPath = ListFile(L"slots");
     g_LibCfg.slots = SLOTS;
-    g_LibCfg.stationsPath = std::wstring(g_Dir) + L"UserTrackPlayer_stations.txt";
+    g_LibCfg.stationsPath = ListFile(L"stations");
     g_LibCfg.stationSlots = STATIONS;
+    g_OffPath = ListFile(L"switched_off");
+    D3DReserve(HighestStationSlot(g_LibCfg.stationsPath));   // the scan corrects it
     // keys added after the first release: appended to an existing ini (the player's edits stay)
     auto addKey = [&](const wchar_t* key, const wchar_t* val) {
         wchar_t v[8];
@@ -268,23 +311,32 @@ static int g_CueIndex[SLOTS];                        // slot -> radio cue index,
 static DWORD g_CueTable;                             // cue table base (20-byte entries)
 static int g_CuesRegistered;
 static __declspec(align(16)) BYTE g_ZeroExtra[0x48 * 4];
+static int g_FirstCue = -1;                          // cue index of slot 0 (the slots' cues follow each other)
 static std::vector<LibraryStation> g_Stations;       // from the last scan
 static std::atomic<bool> g_StationsDirty{false};     // apply on the game thread
 
 // one station slot of the game's station array (game thread; names read by any thread)
 struct SlotState
 {
-    int index = -1;                  // 0-based index in the station array
+    int index = -1;                  // record in the station array, -1 = no room
     bool active = false;             // selectable, has songs
     std::vector<short> songs;        // cue indexes (station +0x194)
     std::vector<char> played;        // station +0x198
+    size_t base = 0;                 // sequential: song at queue item 0 (more songs than the queue holds)
     std::vector<char> adPlayed;      // station +0x15C (radio mode)
     bool ads = false;                // radio mode: adverts in the playlist pattern
     int mode = -1;                   // STATION_SHUFFLE / _SEQUENTIAL / _RADIO (as applied)
+    std::wstring dir;                // station folder, lower case
     wchar_t name[96] = L"", genre[96] = L"";
-    uint32_t nameHash = 0, genreHash = 0;
 };
 static SlotState g_Slot[STATIONS + 1];   // 1..STATIONS
+static int g_SlotOfIndex[RECORDS];       // record -> slot, 0 = not one of ours
+
+static int SlotOfCue(int cue)   // -1 = not one of ours
+{
+    int s = cue - g_FirstCue;
+    return g_FirstCue >= 0 && s >= 0 && s < g_CuesRegistered && g_CueIndex[s] == cue ? s : -1;
+}
 
 static void ApplyLengths()   // g_Lock held
 {
@@ -301,12 +353,21 @@ static void ApplyLengths()   // g_Lock held
 // re-read from the ini each time; the old list stays in use until the new one is swapped in.
 static std::atomic<bool> g_Scanning{false};
 static int g_ScanTotal, g_ScanAdded, g_ScanRemoved;   // last scan's result (g_Lock)
+static std::atomic<int> g_FilesRead{0}, g_FilesToRead{0};   // progress of the running scan
+static std::atomic<int> g_LibraryVersion{0};                // goes up when the list of stations changed
 
 static DWORD WINAPI ScanThread(LPVOID rescanArg)
 {
     bool rescan = rescanArg != nullptr;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     DWORD t0 = GetTickCount();
+    if (g_StationIcons && !rescan)
+    {
+        std::vector<uint32_t> gridIcon, hudIcon;
+        IconFromText("NEW STATION", ICON_W, ICON_H, gridIcon);
+        IconFromText("NEW STATION", HUD_W, HUD_H, hudIcon);
+        D3DSetSpareIcon(gridIcon, hudIcon);
+    }
     if (rescan)
     {
         wchar_t buf[4096];
@@ -316,6 +377,7 @@ static DWORD WINAPI ScanThread(LPVOID rescanArg)
         Log("rescan requested");
     }
     LibraryConfig cfg = g_LibCfg;
+    cfg.read = &g_FilesRead; cfg.toRead = &g_FilesToRead;
     cfg.folders.clear();
     for (size_t a = 0; a <= g_FolderList.size();)
     {
@@ -336,55 +398,96 @@ static DWORD WINAPI ScanThread(LPVOID rescanArg)
     }
     std::vector<LibraryTrack> tracks;
     std::vector<LibraryStation> stations;
-    BuildLibrary(cfg, tracks, stations, [](const char* m) { Log("%s", m); });
-    if (g_StationIcons)
-    {
-        std::vector<uint32_t> grid[ICON_SLOTS], hud[ICON_SLOTS];
-        for (auto& st : stations)
-        {
-            if (st.slot < 1 || st.slot > ICON_SLOTS || !st.tracks) continue;
-            bool ok = !st.icon.empty() && IconFromFile(st.icon, ICON_W, ICON_H, grid[st.slot - 1])
-                      && IconFromFile(st.icon, HUD_W, HUD_H, hud[st.slot - 1]);
-            if (!ok)
-            {
-                if (!st.icon.empty()) Log("  icon %s couldn't be read: station name drawn instead", Narrow(st.icon).c_str());
-                IconFromText(st.name, ICON_W, ICON_H, grid[st.slot - 1]);
-                IconFromText(st.name, HUD_W, HUD_H, hud[st.slot - 1]);
-            }
-        }
-        D3DSetIcons(grid, hud);
-    }
     int added = 0, removed = 0;
+    std::vector<std::wstring> before(SLOTS);   // what the result is compared with: the songs known when the scan began
     {
         std::lock_guard<std::mutex> l(g_Lock);
-        std::vector<std::wstring> old(SLOTS);
-        for (auto& t : g_Tracks) old[t.slot] = t.info.path;
-        std::vector<bool> now(SLOTS, false);
-        for (auto& t : tracks)
-        {
-            now[t.slot] = true;
-            if (_wcsicmp(old[t.slot].c_str(), t.info.path.c_str()) != 0) added++;
-        }
-        for (auto& t : g_Tracks)
-        {
-            bool still = false;
-            for (auto& n : tracks) if (n.slot == t.slot && !_wcsicmp(n.info.path.c_str(), t.info.path.c_str())) { still = true; break; }
-            removed += !still;
-        }
-        g_LibCfg.folders = cfg.folders;
-        g_Tracks = tracks;
-        g_Stations = stations;
-        std::fill(g_TrackOfSlot.begin(), g_TrackOfSlot.end(), -1);
-        for (size_t i = 0; i < g_Tracks.size(); i++) g_TrackOfSlot[g_Tracks[i].slot] = (int)i;
-        ApplyLengths();
-        g_ScanTotal = (int)tracks.size(); g_ScanAdded = added; g_ScanRemoved = removed;
+        for (auto& t : g_Tracks) before[t.slot] = t.info.path;
     }
-    g_StationsDirty = true;
-    g_LibraryDone = true;
+    std::string iconsOf;
+    std::map<std::string, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> icons;   // this scan's, by name and file
+    auto publish = [&](bool last)
+    {
+        std::string shown;
+        for (auto& st : stations) if (st.tracks) shown += std::to_string(st.slot) + "|" + st.name + "|" + Narrow(st.icon) + "\n";
+        int highest = 0;
+        for (auto& st : stations) highest = std::max(highest, st.slot);
+        D3DReserve(highest);
+        if (g_StationIcons && (last || shown != iconsOf))
+        {
+            std::vector<uint32_t> grid[ICON_SLOTS], hud[ICON_SLOTS];
+            for (auto& st : stations)
+            {
+                if (st.slot < 1 || st.slot > ICON_SLOTS || !st.tracks) continue;
+                auto [icon, isNew] = icons.try_emplace(st.name + "|" + Narrow(st.icon));
+                auto& [gridIcon, hudIcon] = icon->second;
+                if (isNew && (st.icon.empty() || !IconFromFile(st.icon, ICON_W, ICON_H, gridIcon) || !IconFromFile(st.icon, HUD_W, HUD_H, hudIcon)))
+                {
+                    if (!st.icon.empty()) Log("  icon %s couldn't be read: station name drawn instead", Narrow(st.icon).c_str());
+                    IconFromText(st.name, ICON_W, ICON_H, gridIcon);
+                    IconFromText(st.name, HUD_W, HUD_H, hudIcon);
+                }
+                grid[st.slot - 1] = gridIcon; hud[st.slot - 1] = hudIcon;
+            }
+            D3DSetIcons(grid, hud);
+        }
+        iconsOf = shown;
+        added = removed = 0;
+        {
+            std::lock_guard<std::mutex> l(g_Lock);
+            for (auto& t : tracks)
+                if (_wcsicmp(before[t.slot].c_str(), t.info.path.c_str()) != 0) added++;
+            std::vector<const std::wstring*> cur(SLOTS, nullptr);
+            for (auto& t : tracks) cur[t.slot] = &t.info.path;
+            for (int s = 0; s < SLOTS; s++)
+                if (!before[s].empty()) removed += !cur[s] || _wcsicmp(cur[s]->c_str(), before[s].c_str()) != 0;
+            g_LibCfg.folders = cfg.folders;
+            g_Tracks = tracks;
+            g_Stations = stations;
+            std::fill(g_TrackOfSlot.begin(), g_TrackOfSlot.end(), -1);
+            for (size_t i = 0; i < g_Tracks.size(); i++) g_TrackOfSlot[g_Tracks[i].slot] = (int)i;
+            ApplyLengths();
+            g_ScanTotal = (int)tracks.size(); g_ScanAdded = added; g_ScanRemoved = removed;
+        }
+        g_StationsDirty = true;
+        g_LibraryDone = true;
+        static std::string listed;   // one scan at a time
+        if (shown != listed) g_LibraryVersion++;
+        listed = shown;
+    };
+    // songs and finished stations show up while new files are still being read
+    bool first = true;
+    EarlyFn early = [&](std::vector<LibraryTrack>& t, std::vector<LibraryStation>& st)
+    {
+        tracks = t; stations = st;
+        publish(false);
+        if (first && !rescan)
+        {
+            Log("%zu known track(s) ready in %lu ms, reading new files", tracks.size(), GetTickCount() - t0);
+            for (auto& x : tracks) before[x.slot] = x.info.path;
+        }
+        first = false;
+    };
+    std::vector<LibraryTrack> all;
+    std::vector<LibraryStation> allStations;
+    BuildLibrary(cfg, all, allStations, [](const char* m) { Log("%s", m); }, early);
+    tracks = std::move(all); stations = std::move(allStations);
+    publish(true);
     Log("%s ready in %lu ms: %zu track(s), %d new, %d removed", rescan ? "rescan" : "library", GetTickCount() - t0,
         tracks.size(), added, removed);
+    std::string list;   // written in one go: a line at a time would take seconds with thousands of songs
     for (auto& t : tracks)
-        Log("  slot %3d  %6.1f s  %s  <- %s", t.slot, t.info.DurationMs() / 1000.0, t.shown.label.c_str(), Narrow(t.info.path).c_str());
+    {
+        if (rescan && !_wcsicmp(before[t.slot].c_str(), t.info.path.c_str())) { before[t.slot].clear(); continue; }   // only changes
+        char b[64];
+        sprintf(b, "  slot %3d  %6.1f s  ", t.slot, t.info.DurationMs() / 1000.0);
+        list += (list.empty() ? "" : "\n") + std::string(b) + t.shown.label + "  <- " + Narrow(t.info.path);
+    }
+    if (!list.empty()) Log("%s:\n%s", rescan ? "new tracks" : "tracks", list.c_str());
+    list.clear();
+    if (rescan)
+        for (auto& p : before) if (!p.empty()) list += (list.empty() ? "  " : "\n  ") + Narrow(p);
+    if (!list.empty()) Log("removed tracks:\n%s", list.c_str());
     CoUninitialize();
     g_Scanning = false;
     return 0;
@@ -394,6 +497,7 @@ static void StartScan(bool rescan)
 {
     bool idle = false;
     if (!g_Scanning.compare_exchange_strong(idle, true)) return;   // one at a time
+    g_FilesRead = 0; g_FilesToRead = 0;
     HANDLE h = CreateThread(nullptr, 0, ScanThread, rescan ? (LPVOID)1 : nullptr, 0, nullptr);
     if (h) CloseHandle(h); else g_Scanning = false;
 }
@@ -443,7 +547,7 @@ static void FindAdverts(DWORD arr, int count)
         best = i;
     }
     if (best >= 0) Log("radio mode adverts: %d commercials of station %d (%s)", g_AdCount, best + 1, (const char*)(arr + STATION_SIZE * best + 0xC0));
-    else Log("radio mode adverts: no game station has commercials -- radio mode plays songs only");
+    else Log("radio mode adverts: no game station has commercials -- radio mode plays tracks only");
 }
 
 // FUN_0055C370(1) loops until it finds an allowed advert: only put adverts into the pattern when
@@ -454,6 +558,216 @@ static bool AnyAdvertAllowed()
         if (g_AdList[k] >= 0 && ((char(__cdecl*)(int))FN_COMMERCIAL_ON)(g_AdList[k])) return true;
     return false;
 }
+
+static const int QUEUE_MAX = 0x200;   // queue items of a station (+0x1A4 .. +0x5A4)
+
+// A sequential station with more songs than its queue holds: the queue is a window into the song list
+// (which goes round). Before a step the window is moved when the current item gets near an end, so
+// that the next and the previous song are always in it. Items that stay are moved, not rewritten: a
+// mission's forced song (FUN_0055C710 writes it into the queue) survives.
+static void MoveWindow(short* q, unsigned short& idx, const std::vector<short>& songs, size_t& base)
+{
+    const int n = (int)songs.size(), margin = QUEUE_MAX / 4;
+    if (n <= QUEUE_MAX || idx >= QUEUE_MAX) return;   // all in the queue / nothing played yet
+    int shift = idx >= QUEUE_MAX - margin ? idx - margin : idx < 2 ? -margin : 0;
+    if (!shift) return;
+    base = (size_t)((((long long)base + shift) % n + n) % n);
+    if (shift > 0) memmove(q, q + shift, (QUEUE_MAX - shift) * 2);
+    else memmove(q - shift, q, (QUEUE_MAX + shift) * 2);
+    for (int i = shift > 0 ? QUEUE_MAX - shift : 0, e = shift > 0 ? QUEUE_MAX : -shift; i < e; i++)
+        q[i] = songs[(base + i) % n];
+    idx = (unsigned short)(idx - shift);
+}
+
+static int UserSlotOf(BYTE* st)   // custom station slot 1..STATIONS of an active slot station, else 0
+{
+    DWORD i = ((DWORD)st - *(DWORD*)STATION_ARRAY) / STATION_SIZE;
+    int n = st && i < RECORDS ? g_SlotOfIndex[i] : 0;
+    return n && g_Slot[n].active ? n : 0;
+}
+
+static void SequentialWindow(BYTE* st)   // game thread
+{
+    int n = UserSlotOf(st);
+    if (n && g_Slot[n].mode == STATION_SEQUENTIAL && *(unsigned short*)(st + 0x5A4) == QUEUE_MAX)
+        MoveWindow((short*)(st + 0x1A4), *(unsigned short*)(st + 0x5A6), g_Slot[n].songs, g_Slot[n].base);
+}
+
+// The game's station list with records for the slots behind it (radio init; g_Lock held). A saved vehicle holds its
+// station's number: this way it changes neither for other stations nor with the number of custom ones. Slots that are
+// already there (tables of an older pack) stay where they are.
+static uint32_t Fnv(const char* s);
+static __declspec(align(16)) BYTE g_Records[RECORDS * STATION_SIZE];
+static int g_Base;            // records of the game and other mods
+static bool g_InitDone;       // radio init is over: the count only covers what is needed
+
+static void MakeStations()
+{
+    BYTE* old = *(BYTE**)STATION_ARRAY;
+    int count = *(int*)STATION_COUNT;
+    for (auto& s : g_Slot) s.index = -1;
+    std::fill(std::begin(g_SlotOfIndex), std::end(g_SlotOfIndex), 0);
+    g_InitDone = false;
+    if (!old || count < 1) { Log("no radio stations: no custom ones either"); return; }
+    int there = 0;
+    for (int i = 0; i < count && i < RECORDS; i++)
+    {
+        const char* file = (const char*)(old + STATION_SIZE * i + 0xC0);
+        int n = 0;
+        if (!_strnicmp(file, "srtt_userstation_", 17) && (n = atoi(file + 17)) >= 1 && n <= STATIONS && g_Slot[n].index < 0)
+        {
+            g_Slot[n].index = i; g_SlotOfIndex[i] = n; there++;
+        }
+    }
+    int room = RECORDS - 1 - count;   // one record stays unused at the end
+    if (room <= 0) { Log("%d radio stations: no room for custom ones", count); return; }
+    memset(g_Records, 0, sizeof g_Records);
+    memcpy(g_Records, old, STATION_SIZE * count);
+    g_Base = count;
+    auto make = [](int n, int index)
+    {
+        BYTE* st = g_Records + STATION_SIZE * index;
+        char id[32];
+        sprintf(id, "srtt_userstation_%d", n);
+        sprintf((char*)st, "SRTT User Station %d", n);
+        sprintf((char*)st + 0x40, "SRTT_USERSTATION_%d", n);         // name (string key)
+        strcpy((char*)st + 0x80, id);                                // image
+        sprintf((char*)st + 0xC0, "%s_radio.xtbl", id);
+        sprintf((char*)st + 0x100, "SRTT_USERSTATION_%d_GENRE", n);
+        *(DWORD*)(st + 0x140) = Fnv(id);                             // Wwise id, also names the station in saves
+        g_Slot[n].index = index;
+        g_SlotOfIndex[index] = n;
+    };
+    int next = g_Base, slots = 0;
+    for (int n = 1; n <= STATIONS && next < RECORDS - 1; n++)
+        if (g_Slot[n].index < 0) make(n, next++);
+    for (int n = 1; n <= STATIONS && g_Slot[n].index >= 0; n++) slots = n;
+    g_LibCfg.stationSlots = slots;
+    *(BYTE**)STATION_ARRAY = g_Records;
+    *(int*)STATION_COUNT = next + 1;   // for the rest of radio init: it sets every record up
+    Log("station list: %d of the game and mods, room for %d custom stations (from station %d)%s", count - there, slots,
+        g_Base + 1, there ? ", some from tables of an older pack" : "");
+    if (slots < STATIONS)
+        for (auto& s : g_Stations)
+            if (s.slot > slots) Log("  station %s has no room until the next scan (slot %d)", s.name.c_str(), s.slot);
+}
+
+static void CoverStations()   // the count: up to the last slot in use behind everything + one unused record. Never goes down
+{
+    if (!g_InitDone) return;
+    int need = g_Base + 1;
+    for (int n = 1; n <= STATIONS; n++)
+        if (g_Slot[n].active && g_Slot[n].index >= g_Base) need = std::max(need, g_Slot[n].index + 2);
+    if (need > *(int*)STATION_COUNT) *(int*)STATION_COUNT = need;
+}
+
+// Stations switched off in the phone. The game keeps them in the save (16 at most, by Wwise id): FUN_0055CF90 writes that
+// list, 0x0055F5F0 switches them off on loading, after FUN_0055EF20 has switched all on. Custom stations are kept
+// out of it and in a file of this ASI, by folder: the same for all saves. All on the game thread.
+static const DWORD CALL_OFF_SAVE = 0x00B95D6A, FN_OFF_SAVE = 0x0055CF90;      // cdecl (ids[16])
+static const DWORD CALL_OFF_LOAD = 0x00B95D8A, FN_OFF_LOAD = 0x0055F5F0;      // cdecl (ids[16])
+static const DWORD CALL_RADIO_RESET = 0x007073F5, FN_RADIO_RESET = 0x0055EF20;
+static const DWORD CALL_SWITCH[] = {0x0083BF32, 0x0083BF42}, FN_SWITCH = 0x0055F550;   // cdecl (station number, off)
+static const BYTE OFF = 0x80;                 // station +0x689
+static const int SAVED_OFF = 16;
+static bool g_OffOwn;                         // the calls are patched
+static bool g_OffKnown;                       // the file exists, or its content was taken over from a save
+static std::vector<std::wstring> g_OffDirs;   // lower case (g_Lock)
+static std::set<int> g_OffImport;             // slots switched off in the save, their folder not known yet
+
+static void SaveOff()
+{
+    if (!WriteFolderList(g_OffPath, "UserTrackPlayer: folders of the custom stations that are switched off, in every save", g_OffDirs))
+        Log("couldn't write %s", Narrow(g_OffPath).c_str());
+}
+
+static std::wstring LowerCase(std::wstring s)
+{
+    if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size());
+    return s;
+}
+
+static bool IsOff(const std::wstring& dir) { return std::find(g_OffDirs.begin(), g_OffDirs.end(), dir) != g_OffDirs.end(); }
+
+static void ApplyOff()   // g_Lock held
+{
+    DWORD arr = *(DWORD*)STATION_ARRAY;
+    if (!g_OffOwn || !arr) return;
+    bool added = false;
+    for (int n = 1; n <= STATIONS; n++)
+    {
+        SlotState& ss = g_Slot[n];
+        if (ss.index < 0 || ss.dir.empty()) continue;
+        if (g_OffImport.erase(n) && !IsOff(ss.dir)) { g_OffDirs.push_back(ss.dir); added = true; }
+        BYTE& flags = *(BYTE*)(arr + STATION_SIZE * ss.index + 0x689);
+        if (ss.active && IsOff(ss.dir)) flags |= OFF; else flags &= ~OFF;
+    }
+    if (added) SaveOff();
+}
+
+static void __cdecl OffSave(DWORD* ids)
+{
+    DWORD arr = *(DWORD*)STATION_ARRAY;
+    int n = 0;
+    memset(ids, 0, SAVED_OFF * 4);
+    for (int i = 1; arr && i < *(int*)STATION_COUNT && n < SAVED_OFF; i++)
+    {
+        BYTE* st = (BYTE*)(arr + STATION_SIZE * i);
+        if ((st[0x689] & OFF) && !(i < RECORDS && g_SlotOfIndex[i])) ids[n++] = *(DWORD*)(st + 0x140);
+    }
+}
+
+static void __cdecl OffLoad(const DWORD* ids)
+{
+    DWORD rest[SAVED_OFF] = {};
+    DWORD arr = *(DWORD*)STATION_ARRAY;
+    {
+        std::lock_guard<std::mutex> l(g_Lock);
+        std::set<int> ours;
+        for (int k = 0; k < SAVED_OFF; k++)
+        {
+            int slot = 0;
+            for (int n = 1; n <= STATIONS && arr && ids[k]; n++)
+                if (g_Slot[n].index >= 0 && *(DWORD*)(arr + STATION_SIZE * g_Slot[n].index + 0x140) == ids[k]) slot = n;
+            if (slot) ours.insert(slot); else rest[k] = ids[k];
+        }
+        if (!g_OffKnown)   // first save loaded with this version
+        {
+            g_OffKnown = true;
+            g_OffImport = ours;
+            if (!ours.empty()) Log("%zu switched-off station(s) taken over from the save", ours.size());
+            SaveOff();
+        }
+    }
+    ((void(__cdecl*)(DWORD*))FN_OFF_LOAD)(rest);
+    std::lock_guard<std::mutex> l(g_Lock);
+    ApplyOff();
+}
+
+static void __fastcall RadioReset(void* ecx, void*)
+{
+    ((void(__fastcall*)(void*))FN_RADIO_RESET)(ecx);
+    std::lock_guard<std::mutex> l(g_Lock);
+    ApplyOff();
+}
+
+static void __cdecl SwitchStation(int number, int off)
+{
+    ((void(__cdecl*)(int, int))FN_SWITCH)(number, off);
+    int i = (signed char)number - 1, n = i >= 0 && i < RECORDS ? g_SlotOfIndex[i] : 0;
+    if (!n) return;
+    std::lock_guard<std::mutex> l(g_Lock);
+    const std::wstring& dir = g_Slot[n].dir;
+    if (dir.empty()) return;
+    std::erase(g_OffDirs, dir);
+    if ((char)off) g_OffDirs.push_back(dir);
+    g_OffImport.erase(n);
+    g_OffKnown = true;
+    SaveOff();
+    Log("station slot %d switched %s", n, (char)off ? "off" : "on");
+}
+
+static std::vector<int> g_Gone;   // records of stations a scan took away (game thread)
 
 static void ApplyStations()   // g_Lock held, game thread
 {
@@ -466,11 +780,6 @@ static void ApplyStations()   // g_Lock held, game thread
     for (int n = 1; n <= STATIONS; n++)
     {
         SlotState& ss = g_Slot[n];
-        char file[64];
-        sprintf(file, "srtt_userstation_%d_radio.xtbl", n);
-        ss.index = -1;
-        for (int i = 0; i < count; i++)
-            if (!_stricmp((const char*)(arr + STATION_SIZE * i + 0xC0), file)) { ss.index = i; break; }
         if (ss.index < 0) continue;
         BYTE* st = (BYTE*)(arr + STATION_SIZE * ss.index);
         int li = -1;
@@ -482,6 +791,7 @@ static void ApplyStations()   // g_Lock held, game thread
                 if (t.station == li && t.slot < g_CuesRegistered && g_CueIndex[t.slot] >= 0)
                     songs.push_back((short)g_CueIndex[t.slot]);
         bool on = !songs.empty();
+        ss.dir = li >= 0 ? LowerCase(g_Stations[li].dir) : std::wstring();
         SetText(ss.name, li >= 0 ? g_Stations[li].name : std::string());
         SetText(ss.genre, li >= 0 ? g_Stations[li].genre : std::string());
         int mode = li >= 0 && g_Stations[li].order >= 0 ? g_Stations[li].order : (int)g_StationOrder;
@@ -498,8 +808,12 @@ static void ApplyStations()   // g_Lock held, game thread
             {
                 // sequential: a fixed queue in track-list order, wrapping to the start -- station flag
                 // 8 is the Mixtape's: FUN_0055C4B0 leaves the queue alone, FUN_0055C820 wraps to 0
-                size_t n = std::min<size_t>(ss.songs.size(), 0x200);
+                // (more than the 512 it holds: SequentialWindow moves it along)
+                size_t n = std::min<size_t>(ss.songs.size(), QUEUE_MAX);
+                ss.base = 0;
                 st[0x689] |= 8;
+                *(const int**)(st + 0x1A0) = SONG_PATTERN;
+                *(unsigned short*)(st + 0x19C) = 1;        // 0 = the station doesn't run at all
                 memcpy(st + 0x1A4, ss.songs.data(), n * 2);
                 *(unsigned short*)(st + 0x5A4) = (unsigned short)n;
                 *(unsigned short*)(st + 0x5A6) = 0xFFFF;   // the next item is queue[0]
@@ -528,35 +842,82 @@ static void ApplyStations()   // g_Lock held, game thread
             ss.ads = on && ads;
         }
         BYTE& flags = st[0x689];
+        if (!on)   // no pattern: the game would try to fill the empty queue on every update
+        {
+            flags &= ~8;
+            *(const int**)(st + 0x1A0) = nullptr;
+            *(unsigned short*)(st + 0x19C) = 0;
+            *(unsigned short*)(st + 0x5A4) = 0;
+        }
         if (on && !(flags & 0x40)) { flags |= 0x60; (*(int*)SELECTABLE_COUNT)++; }
         if (!on && (flags & 0x40)) { flags &= ~0x60; (*(int*)SELECTABLE_COUNT)--; }
         if (on || ss.active)
             Log("station slot %d (radio station %d): %s%s", n, ss.index + 1, on ? Narrow(std::wstring(ss.name)).c_str() : "unused",
-                on ? (" - " + std::to_string(songs.size()) + " songs, " + (mode == STATION_SEQUENTIAL ? "sequential" :
+                on ? (" - " + std::to_string(songs.size()) + " tracks, " + (mode == STATION_SEQUENTIAL ? "sequential" :
                       mode == STATION_SHUFFLE ? "shuffle" : ss.ads ? "radio with adverts" : "radio (no adverts allowed yet)")).c_str() : "");
+        if (ss.active && !on) g_Gone.push_back(ss.index);
         ss.active = on;
     }
+    CoverStations();
+    ApplyOff();
 }
 
 // Station changes from a (re)scan are applied on the game's main thread at the next chance: the
 // per-frame radio-key wrapper (not called while the phone is open), every Mixtape responder call
 // (the rescan poll included) and the phone radio grid's responder (otherwise a station removed
 // by a rescan in the Mixtape would still show in the radio grid, name and all).
+static void UpdateIcons()   // game thread
+{
+    if (!g_StationIcons) return;
+    D3DAdoptSheet();
+    D3DUpdateGrid();
+}
+
+// Everyone tuned to a station that is gone (station +0x670 count, +0x5B0 handles, 0x18 bytes each) gets the next one that
+// plays; without this they stay tuned to silence.
+static void MoveListeners(int index)
+{
+    BYTE* arr = *(BYTE**)STATION_ARRAY;
+    int count = *(int*)STATION_COUNT;
+    BYTE* st = arr + STATION_SIZE * index;
+    DWORD who[8][2];
+    int n = std::min<int>(*(unsigned short*)(st + 0x670), 8), moved = 0;
+    for (int k = 0; k < n; k++) memcpy(who[k], st + 0x5B0 + 0x18 * k, 8);
+    for (int k = 0; k < n; k++)
+        for (int step = 1; step < count; step++)
+        {
+            int to = (index + step) % count;
+            BYTE* t = arr + STATION_SIZE * to;
+            // not the Mixtape, RADIO OFF, police / FBI, switched-off ones; 8 listeners at most
+            if (!to || !(t[0x689] & 0x20) || (t[0x689] & OFF) || (t[0x68A] & 6) || !_strnicmp((char*)t + 0x40, "RADIO_OFF", 9)
+                || *(unsigned short*)(t + 0x670) >= 8) continue;
+            if (((char(__cdecl*)(DWORD, DWORD, int))FN_TUNE)(who[k][0], who[k][1], to + 1)) { moved++; break; }
+        }
+    if (n) Log("radio station %d is gone: %d of %d listener(s) moved to another one", index + 1, moved, n);
+}
+
 static void ApplyPendingStations()
 {
     if (!g_StationsDirty) return;
-    std::lock_guard<std::mutex> l(g_Lock);
-    if (g_CueTable) { ApplyStations(); g_StationsDirty = false; }
+    {
+        std::lock_guard<std::mutex> l(g_Lock);
+        if (g_CueTable) { ApplyStations(); g_StationsDirty = false; }
+    }
+    for (int i : g_Gone) MoveListeners(i);   // calls into the game: not under the lock
+    g_Gone.clear();
 }
 
 // string lookup: SRTT_USERSTATION_<n> / _GENRE answer with the station's name / genre
 static safetyhook::InlineHook g_StringHook;
+static std::unordered_map<uint32_t, int> g_TextSlot;   // text hash -> slot, negative = its genre; complete before the hook is set
 static const wchar_t* __cdecl StringFind(uint32_t hash)
 {
-    for (int n = 1; n <= STATIONS; n++)
+    auto t = g_TextSlot.find(hash);
+    if (t != g_TextSlot.end())
     {
-        if (hash == g_Slot[n].nameHash && g_Slot[n].name[0]) return g_Slot[n].name;
-        if (hash == g_Slot[n].genreHash && g_Slot[n].active) return g_Slot[n].genre;
+        const SlotState& ss = g_Slot[abs(t->second)];
+        if (t->second > 0 && ss.name[0]) return ss.name;
+        if (t->second < 0 && ss.active) return ss.genre;
     }
     return g_StringHook.ccall<const wchar_t*>(hash);
 }
@@ -578,6 +939,11 @@ static void __cdecl RadioInit()
         Log("radio cues: limit %lu -> %lu%s", before, *(DWORD*)CUE_LIMIT_IMM, need ? "" : " (no LimitAdjuster.asi to ask for more)");
     }
     ((void(__cdecl*)())FN_RADIO_INIT)();
+    std::lock_guard<std::mutex> l(g_Lock);
+    if (*(BYTE**)STATION_ARRAY != g_Records) return;
+    g_InitDone = true;
+    *(int*)STATION_COUNT = g_Base + 1;
+    CoverStations();
 }
 
 static void __cdecl RadioInitTail()
@@ -589,7 +955,8 @@ static void __cdecl RadioInitTail()
         std::lock_guard<std::mutex> l(g_Lock);
         g_CueTable = *(DWORD*)CUE_TABLE_IMM;
         g_CuesRegistered = 0;
-        int room = (int)limit - before;
+        DWORD t0 = GetTickCount();
+        int room = std::min<int>(limit, MAX_CUES) - before;
         int n = std::min(SLOTS, room);
         for (int s = 0; s < SLOTS; s++) g_CueIndex[s] = -1;
         for (int s = 0; s < n; s++)
@@ -598,19 +965,22 @@ static void __cdecl RadioInitTail()
             sprintf(name, "SRTT_USERTRACK_%03d", s);
             int idx = ((RegisterFn)FN_REGISTER_CUE)(name, EMPTY_SLOT_MS, 0, 0);
             if (idx < 0 || idx >= (int)limit) break;
+            if (!s) g_FirstCue = idx;
             g_CueIndex[s] = idx;
             *(DWORD*)(g_CueTable + 20 * idx + 8) = (DWORD)g_ZeroExtra;
             g_CuesRegistered = s + 1;
         }
         ApplyLengths();
+        MakeStations();
         ApplyStations();
         if (g_CuesRegistered < SLOTS)
             Log("radio cues: only %d of %d slots registered (cue table %d/%lu%s)", g_CuesRegistered, SLOTS, before, limit,
                 limit < 1000 ? " -- LimitAdjuster.asi missing?" : "");
         else
-            Log("radio cues: %d slots registered as cues %d..%d (table 0x%08lX, %d/%lu used)", SLOTS, g_CueIndex[0],
-                g_CueIndex[SLOTS - 1], g_CueTable, (int)*(short*)CUE_COUNT, limit);
+            Log("radio cues: %d slots registered as cues %d..%d in %lu ms (table 0x%08lX, %d/%lu used)", SLOTS, g_CueIndex[0],
+                g_CueIndex[SLOTS - 1], GetTickCount() - t0, g_CueTable, (int)*(short*)CUE_COUNT, limit);
     }
+    UpdateIcons();
     ((void(__cdecl*)())FN_EVENTS)();
 }
 
@@ -631,15 +1001,52 @@ static void SetArg(void* resp, int index, const Variant& v)
 static void SetStr(void* resp, int index, const char* s) { Variant v{4, 0, {}, {}}; v.v.s = s; SetArg(resp, index, v); }
 static void SetInt(void* resp, int index, long long i) { Variant v{1, 0, {}, {}}; v.v.i = i; SetArg(resp, index, v); }
 
-// Rescan request of the Mixtape: mode 2 = start, 3 = poll. Row: done (0/1), tracks, new, removed.
+// The heap all scripts of the game share: base 0x06187964, size 0x06187968, end of the part in use so far
+// 0x0618796C (it only grows). Logged when the Mixtape made it grow noticeably.
+static void LogScriptMemory(const char* when)
+{
+    static DWORD logged;
+    DWORD base = *(DWORD*)0x06187964, size = *(DWORD*)0x06187968, top = *(DWORD*)0x0618796C;
+    if (!base || top < base || top - base < logged + 0x10000) return;
+    logged = top - base;
+    Log("script memory: %lu of %lu KB used at most so far (%s)", logged / 1024, size / 1024, when);
+}
+
+// all below 2^24: a request number arrives as a 32-bit float
+static const int MODE_GROUPS = 1000000, MODE_PAGE = 2000000, MODE_CUE = 3000000,   // = cell_playlist.lua
+                 MODE_CUT = 4000000, CUT_TITLE = 4100000, CUT_STEP = 40000;
+
+// A name cut to a percentage of its characters, for the song lines at the bottom of the Mixtape (the interface's Lua
+// has no string functions). MODE_CUT + (CUT_TITLE for the title, else the artist) + percent * CUT_STEP + cue.
+static std::string CutName(const std::string& s, int percent)
+{
+    size_t n = s.size() * std::min(std::max(percent, 0), 100) / 100;
+    if (n >= s.size()) return s;
+    n = n > 3 ? n - 3 : 0;
+    while (n && s[n - 1] == ' ') n--;
+    return s.substr(0, n) + "...";
+}
+
+static int StationIdOf(const LibraryTrack& t)   // the Mixtape's station of a song (g_Lock held)
+{
+    if (t.station >= 0 && t.station < (int)g_Stations.size())
+    {
+        int n = g_Stations[t.station].slot;
+        if (n >= 1 && n <= STATIONS && g_Slot[n].active) return g_Slot[n].index + 1;
+    }
+    return STATION_ID;
+}
+
+// Rescan request of the Mixtape: mode 2 = start, 3 = poll. Row: 1, tracks, new, removed -- or 0, files read, of, library version.
 static void RescanRow(void* resp, int mode)
 {
     if (mode == 2) StartScan(true);
     std::lock_guard<std::mutex> l(g_Lock);
-    SetInt(resp, 0, g_Scanning ? 0 : 1);
-    SetInt(resp, 1, g_ScanTotal);
-    SetInt(resp, 2, g_ScanAdded);
-    SetInt(resp, 3, g_ScanRemoved);
+    const bool busy = g_Scanning;   // then: files read, files to read (0 = still looking for files)
+    SetInt(resp, 0, busy ? 0 : 1);
+    SetInt(resp, 1, busy ? (int)g_FilesRead : g_ScanTotal);
+    SetInt(resp, 2, busy ? (int)g_FilesToRead : g_ScanAdded);
+    SetInt(resp, 3, busy ? (int)g_LibraryVersion : g_ScanRemoved);
     ((void(__fastcall*)(void*))FN_COMMIT_ROW)(resp);
 }
 
@@ -648,10 +1055,11 @@ static void RescanRow(void* resp, int mode)
 static void GridRescanRow(void* resp)
 {
     std::lock_guard<std::mutex> l(g_Lock);
-    SetStr(resp, 0, g_Scanning ? "busy" : "done");
-    SetStr(resp, 1, std::to_string(g_ScanTotal).c_str());
-    SetInt(resp, 2, g_ScanAdded);
-    SetStr(resp, 4, std::to_string(g_ScanRemoved).c_str());
+    const bool busy = g_Scanning;   // then: files read, library version, -, files to read
+    SetStr(resp, 0, busy ? "busy" : "done");
+    SetStr(resp, 1, std::to_string(busy ? (int)g_FilesRead : g_ScanTotal).c_str());
+    SetInt(resp, 2, busy ? (int)g_LibraryVersion : g_ScanAdded);
+    SetStr(resp, 4, std::to_string(busy ? (int)g_FilesToRead : g_ScanRemoved).c_str());
     ((void(__fastcall*)(void*))FN_COMMIT_ROW)(resp);
 }
 
@@ -662,15 +1070,20 @@ static char __cdecl GridResponder(int p1, int p2, int p3)
         int mode = ((int(__fastcall*)(int))FN_VARIANT_INT)(p2);
         if (mode == 2 || mode == 3)
         {
-            if (mode == 2)
-            {
-                // the menu gets its answer in this call unless many new files take longer (then it polls)
-                StartScan(true);
-                DWORD t0 = GetTickCount();
-                while (g_Scanning && GetTickCount() - t0 < 2000) Sleep(5);
-                Log("station menu: rescan %s after %lu ms", g_Scanning ? "still running" : "done", GetTickCount() - t0);
-            }
+            if (mode == 2) StartScan(true);   // the menu polls (mode 3) until it is done
             if (void* resp = ((void*(__cdecl*)(DWORD))FN_RESPONDER_GET)(GRID_RESPONDER_HANDLE)) GridRescanRow(resp);
+            return 1;
+        }
+        if (mode == 5)   // after a scan: has the list of stations changed?
+        {
+            ApplyPendingStations();
+            UpdateIcons();
+            if (void* resp = ((void*(__cdecl*)(DWORD))FN_RESPONDER_GET)(GRID_RESPONDER_HANDLE))
+            {
+                SetStr(resp, 0, "version");
+                SetInt(resp, 2, g_LibraryVersion);
+                ((void(__fastcall*)(void*))FN_COMMIT_ROW)(resp);
+            }
             return 1;
         }
         if (mode == 4)   // the menu script failed: second argument = the error
@@ -681,7 +1094,7 @@ static char __cdecl GridResponder(int p1, int p2, int p3)
         }
     }
     ApplyPendingStations();   // the grid lists the selectable stations: hide / show slots first
-    if (g_StationIcons) D3DUpdateGrid();
+    UpdateIcons();
     return ((char(__cdecl*)(int, int, int))FN_GRID_RESPONDER)(p1, p2, p3);
 }
 
@@ -704,32 +1117,72 @@ static char __cdecl Responder(int p1, int p2, int p3)
     {
         RescanRow(resp, mode);   // cell_playlist.lua plist_rescan
     }
-    else if (mode == 1)
+    else if (mode == 1 || mode >= MODE_GROUPS)
     {
+        LogScriptMemory(mode == 1 ? "Mixtape opened" : "Mixtape in use");
         std::lock_guard<std::mutex> l(g_Lock);
-        int rows = 0;
-        if (g_LibraryDone && g_CueTable)
+        if (!g_LibraryDone || !g_CueTable)
+        {
+            if (mode == 1) Log("Mixtape: library still loading");
+            return r;
+        }
+        auto song = [&](const LibraryTrack& t)
+        {
+            int cue = t.slot < g_CuesRegistered ? g_CueIndex[t.slot] : -1;
+            if (cue < 0) return;
+            SetStr(resp, 0, t.shown.artist.c_str());
+            SetStr(resp, 1, t.shown.track.c_str());
+            SetInt(resp, 2, cue);
+            SetInt(resp, 3, StationIdOf(t));
+            SetInt(resp, 4, *(short*)(g_CueTable + 20 * cue + 0xC));
+            SetStr(resp, 5, t.shown.label.c_str());
+            commit();
+        };
+        if (mode == 1)   // the songs of the playlist; the others are asked for in parts
+        {
             for (auto& t : g_Tracks)
+                if (t.slot < g_CuesRegistered && g_CueIndex[t.slot] >= 0 && *(short*)(g_CueTable + 20 * g_CueIndex[t.slot] + 0xC) != -1)
+                    song(t);
+        }
+        else if (mode >= MODE_CUT)
+        {
+            int what = mode - MODE_CUT;
+            bool title = what >= CUT_TITLE;
+            if (title) what -= CUT_TITLE;
+            int s = SlotOfCue(what % CUT_STEP);
+            if (s >= 0 && g_TrackOfSlot[s] >= 0)
             {
-                int cue = t.slot < g_CuesRegistered ? g_CueIndex[t.slot] : -1;
-                if (cue < 0) continue;
-                SetStr(resp, 0, t.shown.artist.c_str());
-                SetStr(resp, 1, t.shown.track.c_str());
-                SetInt(resp, 2, cue);
-                int sid = STATION_ID;
-                if (t.station >= 0 && t.station < (int)g_Stations.size())
-                {
-                    int n = g_Stations[t.station].slot;
-                    if (n >= 1 && n <= STATIONS && g_Slot[n].active) sid = g_Slot[n].index + 1;
-                }
-                SetInt(resp, 3, sid);
-                SetInt(resp, 4, *(short*)(g_CueTable + 20 * cue + 0xC));
-                SetStr(resp, 5, t.shown.label.c_str());
+                const Display& d = g_Tracks[g_TrackOfSlot[s]].shown;
+                SetStr(resp, 0, CutName(title ? d.track : d.artist, what / CUT_STEP).c_str());
                 commit();
-                rows++;
             }
-        static int lastRows = -1;
-        if (rows != lastRows) { Log("Mixtape: %d user track row(s)%s", rows, g_LibraryDone ? "" : " (library still loading)"); lastRows = rows; }
+        }
+        else if (mode >= MODE_CUE)
+        {
+            int s = SlotOfCue(mode - MODE_CUE);
+            if (s >= 0 && g_TrackOfSlot[s] >= 0) song(g_Tracks[g_TrackOfSlot[s]]);
+        }
+        else
+        {
+            bool page = mode >= MODE_PAGE;
+            int station = page ? (mode - MODE_PAGE) / 1000 : mode - MODE_GROUPS;
+            std::vector<const LibraryTrack*> of;
+            for (auto& t : g_Tracks)
+                if (t.slot < g_CuesRegistered && StationIdOf(t) == station) of.push_back(&t);
+            size_t size = of.size() <= PAGE_FROM ? PAGE_FROM : PAGE;
+            if (page)
+            {
+                size_t from = ((mode - MODE_PAGE) % 1000 - 1) * size;
+                for (size_t i = from; i < of.size() && i < from + size; i++) song(*of[i]);
+            }
+            else for (size_t i = 0; i < of.size(); i += size)
+            {
+                std::string label = std::to_string(i + 1) + " - " + std::to_string(std::min(i + size, of.size())) + ": " + of[i]->shown.label;
+                SetStr(resp, 0, label.c_str());
+                SetInt(resp, 1, (long long)(i / size + 1));
+                commit();
+            }
+        }
     }
     return r;
 }
@@ -769,9 +1222,8 @@ static std::string TrackLabel(int cue)   // game thread
     if (cue < 0 || !g_CueTable) return "";
     {
         std::lock_guard<std::mutex> l(g_Lock);
-        for (int s = 0; s < g_CuesRegistered; s++)
-            if (g_CueIndex[s] == cue)
-                return g_TrackOfSlot[s] >= 0 ? g_Tracks[g_TrackOfSlot[s]].shown.label : "";
+        int s = SlotOfCue(cue);
+        if (s >= 0) return g_TrackOfSlot[s] >= 0 ? g_Tracks[g_TrackOfSlot[s]].shown.label : "";
     }
     DWORD hash = *(DWORD*)(g_CueTable + 20 * cue);
     const DWORD* t = *(const DWORD**)TRACK_TABLE_IMM;
@@ -915,6 +1367,7 @@ static void Skip(BYTE* st, int dir)
 {
     int count = *(unsigned short*)(st + 0x5A4);
     if (!count) return;
+    SequentialWindow(st);
     if (dir < 0)
     {
         int idx = *(unsigned short*)(st + 0x5A6);
@@ -1060,14 +1513,6 @@ static void DuckTick()   // game thread, per frame
     Log("voice volume %s: %d voice duck entr%s %s", muted ? "0" : "up", n, n == 1 ? "y" : "ies", muted ? "off (0 dB)" : "restored");
 }
 
-static int UserSlotOf(BYTE* st)   // custom station slot 1..STATIONS of an active slot station, else 0
-{
-    DWORD arr = *(DWORD*)STATION_ARRAY;
-    if (!st || !arr) return 0;
-    for (int n = 1; n <= STATIONS; n++)
-        if (g_Slot[n].active && st == (BYTE*)(arr + STATION_SIZE * g_Slot[n].index)) return n;
-    return 0;
-}
 
 static bool Skippable(BYTE* st)   // the Mixtape (not in radio mode) or a user station not in radio mode
 {
@@ -1142,11 +1587,8 @@ static void __cdecl RadioKeys()
     BYTE* player = ((BYTE*(__cdecl*)())FN_PLAYER)();
     if (!player) return;
     BYTE* st = UserStationOfPlayer();
-    // HUD icon: the vehicle's station, else the player's own (a plugin can make the player a listener on foot)
-    BYTE* hud = st ? st : UserStationOfHandle(*(DWORD*)(player + 8), *(DWORD*)(player + 0xC));
-    if (int n = UserSlotOf(hud)) D3DSetHudStation(n);
     if (!Skippable(st)) st = nullptr;
-    if (g_StationIcons) D3DUpdateHud();
+    UpdateIcons();
     BYTE& bits = *(BYTE*)RADIO_KEY_BITS;
     DWORD mode = *(DWORD*)(player + 0x2070);
     DWORD prevAction = (mode & 4) ? 0x2C : 0x17, nextAction = (mode & 4) ? 0x2B : 0x18;
@@ -1186,8 +1628,7 @@ static char __cdecl NewsGate(BYTE* st)
 {
     DWORD arr = *(DWORD*)STATION_ARRAY;
     bool held = arr && st == (BYTE*)arr && g_StationOrder != STATION_RADIO;   // My Radio (Mixtape)
-    for (int n = 1; n <= STATIONS && arr && !held; n++)
-        if (g_Slot[n].active && st == (BYTE*)(arr + STATION_SIZE * g_Slot[n].index) && g_Slot[n].mode != STATION_RADIO) held = true;
+    if (int n = UserSlotOf(st)) held |= g_Slot[n].mode != STATION_RADIO;
     char hears = ((char(__cdecl*)(BYTE*))FN_NEWS_GATE)(st);
     static DWORD loggedNews;
     static bool loggedHeld;
@@ -1299,7 +1740,7 @@ static void MixSync(BYTE* st, bool current)   // the playlist changed under us?
         g_Mix.items.insert(g_Mix.items.begin() + std::min(where, g_Mix.items.size()), now[at]);
         g_Mix.isAd.insert(g_Mix.isAd.begin() + std::min(where, g_Mix.isAd.size()), 0);
         g_Mix.playlist = now;
-        Log("Mixtape radio: forced song (cue %d) queued", now[at]);
+        Log("Mixtape radio: forced track (cue %d) queued", now[at]);
         return;
     }
     size_t keep = g_Mix.pos;
@@ -1325,7 +1766,11 @@ static void MixSetIndex(BYTE* st)   // +0x5A6 = the current song's playlist inde
 
 static void* __cdecl QueueNext(BYTE* st)
 {
-    if (!MixRadio(st)) return ((void*(__cdecl*)(BYTE*))FN_QUEUE_NEXT)(st);
+    if (!MixRadio(st))
+    {
+        SequentialWindow(st);
+        return ((void*(__cdecl*)(BYTE*))FN_QUEUE_NEXT)(st);
+    }
     MixSync(st, false);
     size_t next = g_Mix.pos == SIZE_MAX ? 0 : g_Mix.pos + 1;
     if (next >= g_Mix.items.size()) { MixBuild(st); next = 0; }
@@ -1397,15 +1842,78 @@ struct Handle
 {
     VirtualWem* wem;
     LONG refs;
-    int slot;
+    int sound;
     bool preview;
 };
 static std::mutex g_IoLock;
 static std::set<Handle*> g_Handles;
-static std::unordered_map<uint32_t, int> g_MediaSlot;   // media id -> slot (+ SLOTS for previews)
+static std::unordered_map<uint32_t, int> g_MediaSlot;   // media id -> sound (+ SOUNDS for previews)
 struct Request { Handle* h; DWORD* info; };
 static std::deque<Request> g_Queue;
 static HANDLE g_QueueEvent;
+
+static uint32_t Fnv(const char* s);
+static int g_SongOfSound[SOUNDS];          // sound -> slot of the song that has it (g_IoLock)
+static DWORD g_SoundUse[SOUNDS];           // when it was last given out (counter, 0 = never)
+static uint32_t g_SoundHash[SOUNDS];       // the sound's switch value
+static int g_SoundOfSong[SLOTS];           // slot -> sound, -1 = none
+
+// ---- 11. sounds for songs -------------------------------------------------------------------------------
+// A starting song keeps the sound it still has, else gets the one given out longest ago that has no open
+// stream. Each station plays one song at a time, so SOUNDS are far more than can be in use.
+static const DWORD FN_PLAY_ITEM = 0x0055E7D0;   // cdecl (station, cue, next cue, seek ms, &playing id) -> ms
+static const DWORD CALL_PLAY_ITEM[] = {0x0055ECFE, 0x0055EEFA};
+static const DWORD PREVIEW_IMM = 0x0083D8EA, FN_PREVIEW = 0x0083D6F0;   // Lua playlist_play_track(cue)
+
+static int BorrowSound(int slot)
+{
+    static DWORD counter;
+    std::lock_guard<std::mutex> l(g_IoLock);
+    int s = g_SoundOfSong[slot];
+    if (s < 0)
+    {
+        bool open[SOUNDS] = {};
+        for (Handle* h : g_Handles) open[h->sound] = true;
+        for (int i = 0; i < SOUNDS; i++)
+            if (!open[i] && (s < 0 || g_SoundUse[i] < g_SoundUse[s])) s = i;
+        if (s < 0) return -1;
+        if (g_SongOfSound[s] >= 0) g_SoundOfSong[g_SongOfSound[s]] = -1;
+        g_SongOfSound[s] = slot;
+        g_SoundOfSong[slot] = s;
+    }
+    g_SoundUse[s] = ++counter;
+    return s;
+}
+
+// the cue holds the hash of the song's sound while the game starts it
+struct CueHash
+{
+    DWORD* entry = nullptr;
+    DWORD own = 0;
+    CueHash(DWORD* cue)
+    {
+        if (!cue || !g_CueTable || (DWORD)cue < g_CueTable) return;
+        int slot = SlotOfCue(((DWORD)cue - g_CueTable) / 20);
+        int s = slot >= 0 ? BorrowSound(slot) : -1;
+        if (s < 0) return;
+        entry = cue; own = *cue;
+        *cue = g_SoundHash[s];
+    }
+    ~CueHash() { if (entry) *entry = own; }
+};
+
+static int __cdecl PlayItem(BYTE* st, DWORD* cue, void* next, DWORD seek, DWORD* playing)
+{
+    CueHash h(cue);
+    return ((int(__cdecl*)(BYTE*, DWORD*, void*, DWORD, DWORD*))FN_PLAY_ITEM)(st, cue, next, seek, playing);
+}
+
+static int __cdecl PlayPreview(void* L)
+{
+    int cue = ((int(__cdecl*)(void*))FN_LUA_GETTOP)(L) >= 1 ? (int)((double(__cdecl*)(void*, int))FN_LUA_TONUMBER)(L, 1) : -1;
+    CueHash h(cue >= 0 && g_CueTable && SlotOfCue(cue) >= 0 ? (DWORD*)(g_CueTable + 20 * cue) : nullptr);
+    return ((int(__cdecl*)(void*))FN_PREVIEW)(L);
+}
 
 static uint32_t Fnv(const char* s)
 {
@@ -1457,15 +1965,19 @@ static int __fastcall OpenById(void* self, void*, DWORD id, DWORD mode, void* fl
     auto it = g_MediaSlot.find(id);
     if (it == g_MediaSlot.end() || !desc)
         return ((int(__fastcall*)(void*, void*, DWORD, DWORD, void*, bool*, DWORD*))g_PrevOpen)(self, nullptr, id, mode, flags, sync, desc);
-    int slot = it->second % SLOTS;
-    bool preview = it->second >= SLOTS;
+    int sound = it->second % SOUNDS, slot;
+    bool preview = it->second >= SOUNDS;
+    {
+        std::lock_guard<std::mutex> l(g_IoLock);
+        slot = g_SongOfSound[sound];
+    }
     VirtualWem* wem;
     {
         std::lock_guard<std::mutex> l(g_Lock);
-        int t = g_LibraryDone ? g_TrackOfSlot[slot] : -1;
+        int t = g_LibraryDone && slot >= 0 ? g_TrackOfSlot[slot] : -1;
         wem = new VirtualWem(t >= 0 ? &g_Tracks[t].info : nullptr, preview, g_Serve);
     }
-    Handle* h = new Handle{wem, 1, slot, preview};
+    Handle* h = new Handle{wem, 1, sound, preview};
     {
         std::lock_guard<std::mutex> l(g_IoLock);
         g_Handles.insert(h);
@@ -1476,7 +1988,7 @@ static int __fastcall OpenById(void* self, void*, DWORD id, DWORD mode, void* fl
     desc[5] = (DWORD)h;
     desc[6] = *(DWORD*)((BYTE*)self + DEVICE_ID_OFFSET);
     if (sync) *sync = true;
-    Log("open slot %d: %s", slot, wem->Describe().c_str());
+    Log("open slot %d (sound %d): %s", slot, sound, wem->Describe().c_str());
     return 1;   // AK_Success
 }
 
@@ -1537,7 +2049,7 @@ static void Install(HMODULE mod)
     GetModuleFileNameW(mod, g_Dir, MAX_PATH);
     if (wchar_t* s = wcsrchr(g_Dir, L'\\')) s[1] = 0;
     _wremove((std::wstring(g_Dir) + L"UserTrackPlayer.log").c_str());
-    Log("UserTrackPlayer " USERTRACKPLAYER_VERSION ": %d slots", SLOTS);
+    Log("UserTrackPlayer " USERTRACKPLAYER_VERSION ": %d slots, %d sounds", SLOTS, SOUNDS);
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     const wchar_t* base = wcsrchr(exe, L'\\');
@@ -1549,17 +2061,22 @@ static void Install(HMODULE mod)
         return;
     }
     LoadConfig();
-    for (int s = 0; s < SLOTS; s++)
+    std::fill(std::begin(g_SoundOfSong), std::end(g_SoundOfSong), -1);
+    for (int s = 0; s < SOUNDS; s++)
     {
         char n[64];
         sprintf(n, "srtt_usertrack_media_%03d", s);         g_MediaSlot[Fnv(n)] = s;
-        sprintf(n, "srtt_usertrack_previewmedia_%03d", s);  g_MediaSlot[Fnv(n)] = SLOTS + s;
+        sprintf(n, "srtt_usertrack_previewmedia_%03d", s);  g_MediaSlot[Fnv(n)] = SOUNDS + s;
+        sprintf(n, "srtt_usertrack_%03d", s);               g_SoundHash[s] = Fnv(n);
+        g_SongOfSound[s] = -1;
     }
     // check everything first, then patch all or nothing
     auto isCall = [](DWORD site, DWORD fn) { return *(BYTE*)site == 0xE8 && *(DWORD*)(site + 1) == fn - (site + 5); };
     bool queueCalls = isCall(CALL_QUEUE_CUR, FN_QUEUE_CUR);
     for (DWORD c : CALL_QUEUE_NEXT) queueCalls &= isCall(c, FN_QUEUE_NEXT);
     for (DWORD c : CALL_QUEUE_PEEK) queueCalls &= isCall(c, FN_QUEUE_PEEK);
+    bool playCalls = *(DWORD*)PREVIEW_IMM == FN_PREVIEW;
+    for (DWORD c : CALL_PLAY_ITEM) playCalls &= isCall(c, FN_PLAY_ITEM);
     // stream manager slots: the game's functions or another mod's hook (chained); code either way
     auto isCode = [](DWORD a) {
         MEMORY_BASIC_INFORMATION mbi;
@@ -1573,6 +2090,7 @@ static void Install(HMODULE mod)
     bool stringFind = !memcmp((void*)FN_STRING_FIND, "\x51\x55\x8B\x6C\x24\x0C", 6) || *(BYTE*)FN_STRING_FIND == 0xE9;
     struct { const char* what; bool ok; } checks[] = {
         {"radio queue calls", queueCalls},
+        {"track start calls", playCalls},
         {"radio init call 0x0055E048", *(BYTE*)CALL_EVENTS == 0xE8 && *(DWORD*)(CALL_EVENTS + 1) == FN_EVENTS - (CALL_EVENTS + 5)},
         {"Mixtape responder 0x0083D6DC", *(DWORD*)RESPONDER_IMM == FN_RESPONDER},
         {"radio grid responder 0x0083BEEB", *(DWORD*)GRID_RESPONDER_IMM == FN_GRID_RESPONDER},
@@ -1587,7 +2105,7 @@ static void Install(HMODULE mod)
     for (auto& c : checks)
         if (!c.ok) Log("  check failed: %s", c.what);
     Log("  stream manager slots: %s", g_PrevOpen == ORIG_OPEN_ID ? "vanilla" : "another mod's hooks, chained");
-    bool ok = queueCalls && *(BYTE*)CALL_EVENTS == 0xE8 && *(DWORD*)(CALL_EVENTS + 1) == FN_EVENTS - (CALL_EVENTS + 5)
+    bool ok = queueCalls && playCalls && *(BYTE*)CALL_EVENTS == 0xE8 && *(DWORD*)(CALL_EVENTS + 1) == FN_EVENTS - (CALL_EVENTS + 5)
            && *(DWORD*)RESPONDER_IMM == FN_RESPONDER && *(DWORD*)GRID_RESPONDER_IMM == FN_GRID_RESPONDER && slots && *(BYTE*)(CUE_LIMIT_IMM - 1) == 0xB8
            && *(BYTE*)CALL_RADIO_KEYS == 0xE8 && *(DWORD*)(CALL_RADIO_KEYS + 1) == FN_RADIO_KEYS - (CALL_RADIO_KEYS + 5)
            && stringFind
@@ -1615,11 +2133,13 @@ static void Install(HMODULE mod)
     for (DWORD c : CALL_QUEUE_NEXT) callTo(c, FN_QUEUE_NEXT, (void*)QueueNext, "station queue next");
     for (DWORD c : CALL_QUEUE_PEEK) callTo(c, FN_QUEUE_PEEK, (void*)QueuePeek, "station queue peek");
     callTo(CALL_QUEUE_CUR, FN_QUEUE_CUR, (void*)QueueCurrent, "station queue current");
+    for (DWORD c : CALL_PLAY_ITEM) callTo(c, FN_PLAY_ITEM, (void*)PlayItem, "track start");
+    Patch(PREVIEW_IMM, FN_PREVIEW, (DWORD)PlayPreview, "playlist_play_track");
     for (int n = 1; n <= STATIONS; n++)
     {
         char key[48];
-        sprintf(key, "SRTT_USERSTATION_%d", n);       g_Slot[n].nameHash = StringHash(key);
-        sprintf(key, "SRTT_USERSTATION_%d_GENRE", n); g_Slot[n].genreHash = StringHash(key);
+        sprintf(key, "SRTT_USERSTATION_%d", n);       g_TextSlot[StringHash(key)] = n;
+        sprintf(key, "SRTT_USERSTATION_%d_GENRE", n); g_TextSlot[StringHash(key)] = -n;
     }
     g_StringHook = safetyhook::create_inline((void*)FN_STRING_FIND, (void*)StringFind);
     Log("  string lookup hook %s; skip hold %lu ms", g_StringHook ? "in place" : "FAILED", g_SkipHoldMs);
@@ -1630,6 +2150,20 @@ static void Install(HMODULE mod)
         Patch(CALL_RADIO_INIT + 1, FN_RADIO_INIT - (CALL_RADIO_INIT + 5), (DWORD)RadioInit - (CALL_RADIO_INIT + 5), "radio init caller");
     else
         Log("  radio init caller 0x%08lX not as expected: not asking for more radio cues", CALL_RADIO_INIT);
+    bool offCalls = isCall(CALL_OFF_SAVE, FN_OFF_SAVE) && isCall(CALL_OFF_LOAD, FN_OFF_LOAD) && isCall(CALL_RADIO_RESET, FN_RADIO_RESET);
+    for (DWORD c : CALL_SWITCH) offCalls &= isCall(c, FN_SWITCH);
+    if (offCalls)
+    {
+        g_OffKnown = GetFileAttributesW(g_OffPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        for (auto& d : ReadFolderList(g_OffPath)) g_OffDirs.push_back(LowerCase(d));
+        g_OffOwn = true;
+        callTo(CALL_OFF_SAVE, FN_OFF_SAVE, (void*)OffSave, "switched-off stations, save");
+        callTo(CALL_OFF_LOAD, FN_OFF_LOAD, (void*)OffLoad, "switched-off stations, load");
+        callTo(CALL_RADIO_RESET, FN_RADIO_RESET, (void*)RadioReset, "radio reset");
+        for (DWORD c : CALL_SWITCH) callTo(c, FN_SWITCH, (void*)SwitchStation, "station switch");
+        Log("  switched-off stations: %s (%zu)", g_OffKnown ? "own list" : "no own list yet, taken over from the first save", g_OffDirs.size());
+    }
+    else Log("  switched-off stations: game code not as expected, they stay in the save (16 at most)");
     StartScan(false);
 }
 

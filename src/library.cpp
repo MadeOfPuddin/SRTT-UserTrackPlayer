@@ -1,6 +1,6 @@
 // library.cpp -- see library.h
 //
-// Slot map (UserTrackPlayer_slots.txt): one line per slot ever used,
+// Slot map (UserTrackPlayer\slots.txt): one line per slot ever used,
 //     <slot> TAB <A = active | R = removed> TAB <file size> TAB <removed at, unix s> TAB <path>
 // A file keeps its slot for as long as it exists (the game stores Mixtape playlists as radio
 // cue indexes, and every slot is one fixed cue). When a file disappears its slot is marked R
@@ -8,7 +8,7 @@
 // entry of a removed file doesn't suddenly play another song. A file that moved (same name and
 // size, different folder) gets its old slot back.
 //
-// Probe cache (UserTrackPlayer_index.txt): size, mtime, rate, channels, frames, artist, title,
+// Probe cache (UserTrackPlayer\index.txt): size, mtime, rate, channels, frames, artist, title,
 // path (tab separated, UTF-8); files whose size and time match aren't opened again.
 
 #include "library.h"
@@ -18,6 +18,9 @@
 #include <shobjidl.h>
 #include <shlwapi.h>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -85,13 +88,22 @@ static std::string JoinNul(const std::string& s)
     return out;
 }
 
+std::wstring LongPath(const std::wstring& path)
+{
+    if (path.size() < 240 || path.compare(0, 4, L"\\\\?\\") == 0) return path;
+    std::wstring p = path;
+    for (wchar_t& c : p) if (c == L'/') c = L'\\';   // the prefix switches off this conversion
+    if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    return p[1] == L':' ? L"\\\\?\\" + p : path;
+}
+
 struct File
 {
     HANDLE h = INVALID_HANDLE_VALUE;
     uint64_t size = 0;
     explicit File(const std::wstring& p)
     {
-        h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        h = CreateFileW(LongPath(p).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h != INVALID_HANDLE_VALUE) { LARGE_INTEGER s; GetFileSizeEx(h, &s); size = s.QuadPart; }
     }
     ~File() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
@@ -480,6 +492,8 @@ std::string GameText(const std::string& utf8)
     for (wchar_t c : nf)
     {
         if (c >= 0x300 && c < 0x370) continue;               // combining accents
+        if (c == '[' || c == '{') { out += '('; continue; }   // the game's texts: [..] and {..} are formatting codes
+        if (c == ']' || c == '}') { out += ')'; continue; }
         if (c >= 0x20 && c < 0x7f) { out += (char)c; continue; }
         switch (c)
         {
@@ -535,7 +549,7 @@ static std::wstring ResolveLink(const std::wstring& lnk)
     IPersistFile* pf = nullptr;
     if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf))))
     {
-        if (SUCCEEDED(pf->Load(lnk.c_str(), STGM_READ)))
+        if (SUCCEEDED(pf->Load(LongPath(lnk).c_str(), STGM_READ)))
         {
             wchar_t p[MAX_PATH * 4] = {};
             if (SUCCEEDED(sl->GetPath(p, MAX_PATH * 4, nullptr, 0))) out = p;
@@ -560,13 +574,14 @@ static void AddFile(std::map<std::wstring, Found>& files, const std::wstring& pa
 }
 
 static void ScanDir(const std::wstring& dir, std::wstring station, std::set<std::wstring>& seenDirs,
-                    std::map<std::wstring, Found>& files, std::map<std::wstring, std::wstring>& stationDirs, int depth)
+                    std::map<std::wstring, Found>& files, std::map<std::wstring, std::wstring>& stationDirs, const LogFn& log, int depth)
 {
-    wchar_t full[MAX_PATH * 4];
-    if (!GetFullPathNameW(dir.c_str(), MAX_PATH * 4, full, nullptr)) return;
+    wchar_t full[4096];
+    DWORD len = GetFullPathNameW(dir.c_str(), 4096, full, nullptr);
+    if (!len || len >= 4096) return;
     std::wstring d = full;
     while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
-    if (GetFileAttributesW((d + L"\\station.ini").c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (GetFileAttributesW(LongPath(d + L"\\station.ini").c_str()) != INVALID_FILE_ATTRIBUTES)
     {
         station = d;
         stationDirs.emplace(Lower(d), d);
@@ -574,20 +589,28 @@ static void ScanDir(const std::wstring& dir, std::wstring station, std::set<std:
     // once per station: a folder may be found outside a station first
     if (depth > 16 || !seenDirs.insert(Lower(d) + L"|" + Lower(station)).second) return;
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    HANDLE h = FindFirstFileW(LongPath(d + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        if (depth) log(("  skipped folder " + Narrow(d) + ": can't be opened").c_str());
+        return;
+    }
     do
     {
         std::wstring n = fd.cFileName;
         if (n == L"." || n == L"..") continue;
         std::wstring p = d + L"\\" + n;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ScanDir(p, station, seenDirs, files, stationDirs, depth + 1);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ScanDir(p, station, seenDirs, files, stationDirs, log, depth + 1);
         else if (Lower(n).size() > 4 && Lower(n).substr(n.size() - 4) == L".lnk")
         {
             std::wstring target = ResolveLink(p);
-            DWORD a = target.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(target.c_str());
-            if (a == INVALID_FILE_ATTRIBUTES) continue;
-            if (a & FILE_ATTRIBUTE_DIRECTORY) ScanDir(target, station, seenDirs, files, stationDirs, depth + 1);
+            DWORD a = target.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(LongPath(target).c_str());
+            if (a == INVALID_FILE_ATTRIBUTES)
+            {
+                log(("  skipped shortcut " + Narrow(p) + ": " + (target.empty() ? "no file or folder" : "not found: " + Narrow(target))).c_str());
+                continue;
+            }
+            if (a & FILE_ATTRIBUTE_DIRECTORY) ScanDir(target, station, seenDirs, files, stationDirs, log, depth + 1);
             else if (AudioExt(target)) AddFile(files, target, station);
         }
         else if (AudioExt(n)) AddFile(files, p, station);
@@ -669,7 +692,7 @@ static LibraryStation ReadStation(const std::wstring& dir)
 {
     LibraryStation s;
     s.dir = dir;
-    std::wstring ini = dir + L"\\station.ini";
+    std::wstring ini = LongPath(dir + L"\\station.ini");
     wchar_t buf[1024];
     std::wstring folder = dir.substr(dir.find_last_of(L"\\/") + 1);
     GetPrivateProfileStringW(L"Station", L"Name", folder.c_str(), buf, 1024, ini.c_str());
@@ -684,78 +707,51 @@ static LibraryStation ReadStation(const std::wstring& dir)
     {
         std::wstring p = buf;
         if (p.size() < 2 || (p[1] != L':' && p[0] != L'\\')) p = dir + L"\\" + p;
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) s.icon = p;
+        if (GetFileAttributesW(LongPath(p).c_str()) != INVALID_FILE_ATTRIBUTES) s.icon = p;
     }
     for (auto* stem : {L"icon", L"logo", L"station", L"folder", L"cover"})
         for (auto* ext : IMAGE_EXTS)
             if (s.icon.empty())
             {
                 std::wstring p = dir + L"\\" + stem + L"." + ext;
-                if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) s.icon = p;
+                if (GetFileAttributesW(LongPath(p).c_str()) != INVALID_FILE_ATTRIBUTES) s.icon = p;
             }
     return s;
 }
 
-void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std::vector<LibraryStation>& stations,
-                  const LogFn& log)
+int HighestStationSlot(const std::wstring& stationsPath)
+{
+    int n = 0;
+    for (auto& l : ReadLines(stationsPath))
+        if (SplitTabs(l).size() == 2) n = std::max(n, atoi(l.c_str()));
+    return n;
+}
+
+std::vector<std::wstring> ReadFolderList(const std::wstring& path)
+{
+    std::vector<std::wstring> v;
+    for (auto& l : ReadLines(path)) v.push_back(Widen(l));
+    return v;
+}
+
+bool WriteFolderList(const std::wstring& path, const char* comment, const std::vector<std::wstring>& folders)
+{
+    std::string s = std::string("# ") + comment + "\n";
+    for (auto& f : folders) s += NoTabs(Narrow(f)) + "\n";
+    return WriteText(path, s);
+}
+
+// Gives the tracks their slots and stations. early = files are still being read: a file that isn't in `tracks` yet keeps
+// its slot, nothing counts as removed, and new tracks only take slots that were never used. Those are written down at
+// once, so that a track keeps its slot from the first call on.
+static void Assign(const LibraryConfig& cfg, const std::vector<TrackInfo>& tracks, const std::map<std::wstring, Found>& foundAll,
+                   const std::map<std::wstring, std::wstring>& stationDirs, bool early, std::vector<LibraryTrack>& out,
+                   std::vector<LibraryStation>& stations, int& full, const LogFn& log)
 {
     char msg[1024];
     out.clear();
     stations.clear();
-    // 1. files
-    std::set<std::wstring> seen;
-    std::map<std::wstring, Found> foundAll;       // lower-case path -> path, station folder
-    std::map<std::wstring, std::wstring> stationDirs;
-    for (auto& f : cfg.folders) ScanDir(f, L"", seen, foundAll, stationDirs, 0);
-    std::map<std::wstring, std::wstring> found;   // lower-case path -> path
-    for (auto& [k, f] : foundAll) found.emplace(k, f.path);
-    // 2. probe (cache)
-    std::map<std::wstring, TrackInfo> cache;
-    for (auto& l : ReadLines(cfg.indexPath))
-    {
-        auto f = SplitTabs(l);
-        if (f.size() != 8) continue;
-        TrackInfo t;
-        t.size = _strtoui64(f[0].c_str(), nullptr, 10); t.mtime = _strtoui64(f[1].c_str(), nullptr, 10);
-        t.rate = strtoul(f[2].c_str(), nullptr, 10); t.channels = (uint16_t)strtoul(f[3].c_str(), nullptr, 10);
-        t.frames = _strtoui64(f[4].c_str(), nullptr, 10); t.artist = f[5]; t.title = f[6]; t.path = Widen(f[7]);
-        cache[Lower(t.path)] = t;
-    }
-    std::vector<TrackInfo> tracks;
-    int probed = 0, cached = 0, bad = 0;
-    for (auto& [key, path] : found)
-    {
-        WIN32_FILE_ATTRIBUTE_DATA a;
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) continue;
-        uint64_t size = (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
-        uint64_t mtime = (uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
-        auto c = cache.find(key);
-        if (c != cache.end() && c->second.size == size && c->second.mtime == mtime && c->second.frames && c->second.rate)
-        {
-            TrackInfo t = c->second; t.path = path;
-            tracks.push_back(t); cached++;
-            continue;
-        }
-        TrackInfo t;
-        t.path = path; t.size = size; t.mtime = mtime;
-        DWORD t0 = GetTickCount();
-        if (ProbeTrack(t)) { tracks.push_back(t); probed++; }
-        else
-        {
-            bad++;
-            sprintf(msg, "  skipped %s: %s", Narrow(path).c_str(), t.error.c_str());
-            log(msg);
-        }
-        if (GetTickCount() - t0 > 2000) { sprintf(msg, "  (probing %s took %lu ms)", Narrow(path).c_str(), GetTickCount() - t0); log(msg); }
-    }
-    std::string idx = "# UserTrackPlayer probe cache: size, mtime, rate, channels, frames, artist, title, path\n";
-    for (auto& t : tracks)
-    {
-        char b[160];
-        sprintf(b, "%llu\t%llu\t%u\t%u\t%llu\t", t.size, t.mtime, t.rate, t.channels, t.frames);
-        idx += b + NoTabs(t.artist) + "\t" + NoTabs(t.title) + "\t" + NoTabs(Narrow(t.path)) + "\n";
-    }
-    WriteText(cfg.indexPath, idx);
+    full = 0;
     // 3. slots
     std::vector<SlotEntry> slots(cfg.slots);
     for (auto& l : ReadLines(cfg.slotsPath))
@@ -780,31 +776,35 @@ void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std:
         auto it = byPath.find(Lower(tracks[i].path));
         if (it != byPath.end() && !taken[it->second]) { slotOf[i] = it->second; taken[it->second] = true; }
     }
-    for (int s = 0; s < cfg.slots; s++)                       // gone since last time
+    if (early)
+        for (int s = 0; s < cfg.slots; s++)
+            if (slots[s].used && !taken[s] && foundAll.count(Lower(slots[s].path))) taken[s] = true;
+    for (int s = 0; s < cfg.slots && !early; s++)             // gone since last time
         if (slots[s].used && slots[s].active && !taken[s]) { slots[s].active = false; slots[s].removedAt = now; }
     auto fileName = [](const std::wstring& p) { return Lower(p.substr(p.find_last_of(L"\\/") + 1)); };
-    for (size_t i = 0; i < tracks.size(); i++)                // moved: same name + size
+    std::multimap<std::pair<uint64_t, std::wstring>, int> free;   // size, name -> slots without a file, lowest first
+    for (int s = 0; s < cfg.slots; s++)
+        if (slots[s].used && !taken[s]) free.emplace(std::make_pair(slots[s].size, fileName(slots[s].path)), s);
+    for (size_t i = 0; i < tracks.size() && !free.empty(); i++)   // moved: same name + size
     {
         if (slotOf[i] >= 0) continue;
-        for (int s = 0; s < cfg.slots; s++)
-            if (slots[s].used && !taken[s] && slots[s].size == tracks[i].size && fileName(slots[s].path) == fileName(tracks[i].path))
-            {
-                slotOf[i] = s; taken[s] = true; break;
-            }
+        auto it = free.find({tracks[i].size, fileName(tracks[i].path)});
+        if (it == free.end()) continue;
+        slotOf[i] = it->second; taken[it->second] = true;
+        free.erase(it);
     }
-    int full = 0;
+    std::vector<int> order;   // never-used slots, then the removed ones, oldest removal first
+    for (int s = 0; s < cfg.slots; s++) if (!slots[s].used && !taken[s]) order.push_back(s);
+    size_t unused = order.size();
+    for (int s = 0; s < cfg.slots; s++) if (slots[s].used && !taken[s]) order.push_back(s);
+    std::stable_sort(order.begin() + unused, order.end(), [&](int a, int b) { return slots[a].removedAt < slots[b].removedAt; });
+    size_t nextFree = 0;
+    if (early) order.resize(unused);
     for (size_t i = 0; i < tracks.size(); i++)                // new: never-used slot, else oldest removal
     {
         if (slotOf[i] >= 0) continue;
-        int pick = -1;
-        for (int s = 0; s < cfg.slots && pick < 0; s++)
-            if (!slots[s].used && !taken[s]) pick = s;
-        if (pick < 0)
-        {
-            for (int s = 0; s < cfg.slots; s++)
-                if (!taken[s] && (pick < 0 || slots[s].removedAt < slots[pick].removedAt)) pick = s;
-        }
-        if (pick < 0) { full++; continue; }
+        if (nextFree >= order.size()) { full++; continue; }
+        int pick = order[nextFree++];
         slotOf[i] = pick; taken[pick] = true;
     }
     std::string map = "# UserTrackPlayer slot map: slot, A(ctive)/R(emoved), size, removed at (unix s), path\n";
@@ -821,7 +821,7 @@ void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std:
             sprintf(b, "%d\t%s\t%llu\t%llu\t", s, slots[s].active ? "A" : "R", slots[s].size, slots[s].removedAt);
             map += b + NoTabs(Narrow(slots[s].path)) + "\n";
         }
-    WriteText(cfg.slotsPath, map);
+    if (!early || nextFree) WriteText(cfg.slotsPath, map);
     for (size_t i = 0; i < tracks.size(); i++)
         if (slotOf[i] >= 0)
         {
@@ -837,7 +837,7 @@ void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std:
         if (!c) c = StrCmpLogicalW(a.info.path.c_str(), b.info.path.c_str());   // folder, then file name
         return c ? c < 0 : a.slot < b.slot;
     });
-    // 4. stations: UserTrackPlayer_stations.txt keeps each station folder in its slot
+    // 4. stations: UserTrackPlayer\stations.txt keeps each station folder in its slot
     //    (<slot> TAB <folder>); new stations take the lowest free slot, in name order.
     for (auto& [k, dir] : stationDirs) stations.push_back(ReadStation(dir));
     std::sort(stations.begin(), stations.end(), [](const LibraryStation& a, const LibraryStation& b) {
@@ -873,7 +873,7 @@ void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std:
         if (!have && v >= 1 && v <= cfg.stationSlots && !used[v])
             smap += std::to_string(v) + "\t" + NoTabs(Narrow(k)) + "\n", used[v] = true;
     }
-    WriteText(cfg.stationsPath, smap);
+    if (!early) WriteText(cfg.stationsPath, smap);
     std::map<std::wstring, int> stationIndex;
     for (size_t i = 0; i < stations.size(); i++)
         if (stations[i].slot) stationIndex[Lower(stations[i].dir)] = (int)i;
@@ -884,18 +884,163 @@ void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std:
         auto it = stationIndex.find(Lower(f->second.station));
         if (it != stationIndex.end()) { t.station = it->second; stations[it->second].tracks++; }
     }
+    if (early) return;
     for (auto& s : stations)
     {
-        sprintf(msg, "station %s: slot %d, %d track(s), icon %s  <- %s", s.name.c_str(), s.slot, s.tracks,
-                s.icon.empty() ? "(none: name drawn)" : Narrow(s.icon).c_str(), Narrow(s.dir).c_str());
-        log(msg);
+        log(("station " + s.name + ": slot " + std::to_string(s.slot) + ", " + std::to_string(s.tracks) + " track(s), icon "
+             + (s.icon.empty() ? std::string("(none: name drawn)") : Narrow(s.icon)) + "  <- " + Narrow(s.dir)).c_str());
     }
     if (noSlot)
     {
-        sprintf(msg, "  %d station(s) left out: only %d station slots (their tracks stay in USER TRACKS)", noSlot, cfg.stationSlots);
+        sprintf(msg, "  %d station(s) left out: there is room for %d (their tracks stay in USER TRACKS)", noSlot, cfg.stationSlots);
         log(msg);
     }
+}
+
+void BuildLibrary(const LibraryConfig& cfg, std::vector<LibraryTrack>& out, std::vector<LibraryStation>& stations,
+                  const LogFn& log, const EarlyFn& early)
+{
+    char msg[1024];
+    out.clear();
+    stations.clear();
+    // 1. files
+    std::set<std::wstring> seen;
+    std::map<std::wstring, Found> foundAll;       // lower-case path -> path, station folder
+    std::map<std::wstring, std::wstring> stationDirs;
+    for (auto& f : cfg.folders) ScanDir(f, L"", seen, foundAll, stationDirs, log, 0);
+    std::map<std::wstring, std::wstring> found;   // lower-case path -> path
+    for (auto& [k, f] : foundAll) found.emplace(k, f.path);
+    // 2. probe (cache)
+    std::map<std::wstring, TrackInfo> cache;
+    for (auto& l : ReadLines(cfg.indexPath))
+    {
+        auto f = SplitTabs(l);
+        if (f.size() != 8) continue;
+        TrackInfo t;
+        t.size = _strtoui64(f[0].c_str(), nullptr, 10); t.mtime = _strtoui64(f[1].c_str(), nullptr, 10);
+        t.rate = strtoul(f[2].c_str(), nullptr, 10); t.channels = (uint16_t)strtoul(f[3].c_str(), nullptr, 10);
+        t.frames = _strtoui64(f[4].c_str(), nullptr, 10); t.artist = f[5]; t.title = f[6]; t.path = Widen(f[7]);
+        cache[Lower(t.path)] = t;
+    }
+    struct Item { std::wstring key; TrackInfo t; enum { TODO, CACHED, READ, BAD } state; };
+    std::vector<Item> items;                      // in path order
+    std::vector<size_t> todo;                     // files that have to be read
+    int probed = 0, cached = 0, bad = 0, full = 0;
+    for (auto& [key, path] : found)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        if (!GetFileAttributesExW(LongPath(path).c_str(), GetFileExInfoStandard, &a))
+        {
+            bad++;
+            log(("  skipped " + Narrow(path) + ": can't be read").c_str());
+            continue;
+        }
+        uint64_t size = (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+        uint64_t mtime = (uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+        auto c = cache.find(key);
+        Item it;
+        it.key = key;
+        if (c != cache.end() && c->second.size == size && c->second.mtime == mtime && c->second.frames && c->second.rate)
+        {
+            it.t = c->second; it.state = Item::CACHED;
+            cached++;
+        }
+        else
+        {
+            it.t.size = size; it.t.mtime = mtime; it.state = Item::TODO;
+            todo.push_back(items.size());
+        }
+        it.t.path = path;
+        items.push_back(std::move(it));
+    }
+    auto readable = [&]
+    {
+        std::vector<TrackInfo> v;
+        for (auto& it : items) if (it.state == Item::CACHED || it.state == Item::READ) v.push_back(it.t);
+        return v;
+    };
+    // what is there so far. A station's new songs only come when all of them are read: every change starts its queue again
+    auto publish = [&]
+    {
+        std::set<std::wstring> open;
+        auto stationOf = [&](const Item& it) -> const std::wstring& { return foundAll.find(it.key)->second.station; };
+        for (auto& it : items) if (it.state == Item::TODO) open.insert(stationOf(it));
+        std::vector<TrackInfo> v;
+        for (auto& it : items)
+            if (it.state == Item::CACHED || (it.state == Item::READ && (stationOf(it).empty() || !open.count(stationOf(it))))) v.push_back(it.t);
+        Assign(cfg, v, foundAll, stationDirs, true, out, stations, full, log);
+        early(out, stations);
+    };
+    if (early && cached && !todo.empty()) publish();
+    auto writeCache = [&]
+    {
+        std::string idx = "# UserTrackPlayer probe cache: size, mtime, rate, channels, frames, artist, title, path\n";
+        auto add = [&](const TrackInfo& t)
+        {
+            char b[160];
+            sprintf(b, "%llu\t%llu\t%u\t%u\t%llu\t", t.size, t.mtime, t.rate, t.channels, t.frames);
+            idx += b + NoTabs(t.artist) + "\t" + NoTabs(t.title) + "\t" + NoTabs(Narrow(t.path)) + "\n";
+        };
+        for (auto& it : items)
+            if (it.state == Item::CACHED || it.state == Item::READ) add(it.t);
+        WriteText(cfg.indexPath, idx);
+    };
+    // new and changed files: several threads, the rest of the time this one reports and keeps what is done so far
+    std::mutex lock;                              // item states and texts, the log
+    std::atomic<size_t> next{0}, done{0};
+    auto work = [&]
+    {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (size_t n; (n = next++) < todo.size(); done++)
+        {
+            TrackInfo t;
+            {
+                std::lock_guard<std::mutex> l(lock);
+                t = items[todo[n]].t;
+            }
+            DWORD t0 = GetTickCount();
+            bool ok = false;
+            try { ok = ProbeTrack(t); }
+            catch (const std::exception&) { t.error = "not enough memory"; }
+            DWORD ms = GetTickCount() - t0;
+            std::lock_guard<std::mutex> l(lock);
+            if (!ok) log(("  skipped " + Narrow(t.path) + ": " + t.error).c_str());
+            if (ms > 2000) log(("  (reading " + Narrow(t.path) + " took " + std::to_string(ms) + " ms)").c_str());
+            Item& it = items[todo[n]];
+            it.t = std::move(t);
+            it.state = ok ? Item::READ : Item::BAD;
+        }
+        CoUninitialize();
+    };
+    if (cfg.read) *cfg.read = 0;
+    if (cfg.toRead) *cfg.toRead = (int)todo.size();
+    std::vector<std::thread> threads;
+    size_t count = std::min<size_t>(todo.size(), std::min(6u, std::max(1u, std::thread::hardware_concurrency() / 2)));
+    for (size_t i = 0; i < count; i++) threads.emplace_back(work);
+    size_t shown = 0;
+    for (DWORD said = GetTickCount(), sent = said; done < todo.size(); )
+    {
+        Sleep(10);
+        if (cfg.read) *cfg.read = (int)done;
+        if (early && done != shown && GetTickCount() - sent >= 2000)
+        {
+            std::lock_guard<std::mutex> l(lock);
+            shown = done;
+            publish();
+            sent = GetTickCount();
+        }
+        if (GetTickCount() - said < 10000) continue;
+        said = GetTickCount();
+        std::lock_guard<std::mutex> l(lock);
+        writeCache();
+        sprintf(msg, "  reading the files: %zu of %zu", (size_t)done, todo.size());
+        log(msg);
+    }
+    for (auto& t : threads) t.join();
+    for (auto& it : items) { probed += it.state == Item::READ; bad += it.state == Item::BAD; }
+    writeCache();
+    Assign(cfg, readable(), foundAll, stationDirs, false, out, stations, full, log);
     sprintf(msg, "library: %zu file(s) found, %d probed, %d from cache, %d skipped, %zu with a slot%s",
-            found.size(), probed, cached, bad, out.size(), full ? " (SLOTS FULL: some files left out)" : "");
+            found.size(), probed, cached, bad, out.size(), full ? (" (SLOTS FULL: " + std::to_string(full) + " left out)").c_str() : "");
     log(msg);
 }
