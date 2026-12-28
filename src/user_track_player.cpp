@@ -100,7 +100,7 @@
 #include <random>
 #include <unordered_map>
 
-#define USERTRACKPLAYER_VERSION "1.1.0"
+#define USERTRACKPLAYER_VERSION "1.1.1"
 
 static const int SOUNDS = 500;              // = the slot sounds in the pack: songs that can be in use at once
 static const int SLOTS = 10000;             // songs; each has its own radio cue
@@ -173,6 +173,7 @@ static void Log(const char* fmt, ...)
 
 static ServeParams g_Serve;
 static std::wstring g_OffPath;       // list of switched-off station folders
+static std::wstring g_LayoutPath;    // radio tracks of the game and other mods, for saved playlists
 static DWORD g_SkipHoldMs = 400;
 static std::atomic<int> g_StationOrder{STATION_SHUFFLE};   // STATION_SHUFFLE / _SEQUENTIAL / _RADIO
 static bool g_StationIcons = true;
@@ -274,6 +275,7 @@ static void LoadConfig()
     g_LibCfg.stationsPath = ListFile(L"stations");
     g_LibCfg.stationSlots = STATIONS;
     g_OffPath = ListFile(L"switched_off");
+    g_LayoutPath = ListFile(L"layouts");
     D3DReserve(HighestStationSlot(g_LibCfg.stationsPath));   // the scan corrects it
     // keys added after the first release: appended to an existing ini (the player's edits stay)
     auto addKey = [&](const wchar_t* key, const wchar_t* val) {
@@ -767,6 +769,136 @@ static void __cdecl SwitchStation(int number, int off)
     Log("station slot %d switched %s", n, (char)off ? "off" : "on");
 }
 
+// The Mixtape playlist in the save: 512 cue numbers at most (s16, -1 ends the list). Cues are numbered at radio init in the
+// order of the stations, our slots last, so another radio mod moves the numbers. FUN_0055CF40 fills the unused rest with -1
+// and FUN_0055E2B0 stops at the first -1: a tag behind it says which numbering the list was written with. The numberings
+// (names of all cues before ours) are kept in UserTrackPlayer\layouts.txt. All on the game thread.
+static const DWORD CALL_LIST_SAVE = 0x00B95D2A, FN_LIST_SAVE = 0x0055CF40;    // cdecl (s16 list[512])
+static const DWORD CALL_LIST_LOAD = 0x00B95D4A, FN_LIST_LOAD = 0x0055E2B0;    // cdecl (s16 list[512])
+static const int LIST_MAX = 512;
+static const WORD TAG_1 = 0x5455, TAG_2 = 0x314C;
+static const int TAG_WORDS = 5;               // TAG_1, TAG_2, cue number of our first slot, layout (2 words)
+static std::vector<DWORD> g_Layout;           // names of the cues before our slots, now
+static DWORD g_LayoutId;
+
+static DWORD LayoutId(const std::vector<DWORD>& names)
+{
+    DWORD h = 0x811C9DC5;
+    for (DWORD v : names)
+        for (int k = 0; k < 32; k += 8) h = (h ^ ((v >> k) & 0xFF)) * 0x01000193;
+    return h;
+}
+
+// a line per numbering: id, count, names (hex). A damaged line doesn't match its id.
+static bool ReadLayout(DWORD id, std::vector<DWORD>& names)
+{
+    FILE* f = _wfopen(g_LayoutPath.c_str(), L"rb");
+    if (!f) return false;
+    std::string s;
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) s.append(buf, n);
+    fclose(f);
+    for (size_t a = 0; a < s.size();)
+    {
+        size_t e = s.find('\n', a);
+        if (e == std::string::npos) e = s.size();
+        std::string line = s.substr(a, e - a);
+        a = e + 1;
+        char* p = &line[0];
+        char* q;
+        if (line.empty() || line[0] == '#' || strtoul(p, &q, 16) != id || q == p) continue;
+        size_t count = strtoul(q, &q, 10);
+        names.clear();
+        for (char* r; names.size() <= count; q = r)
+        {
+            DWORD v = strtoul(q, &r, 16);
+            if (r == q) break;
+            names.push_back(v);
+        }
+        if (names.size() == count && LayoutId(names) == id) return true;
+    }
+    names.clear();
+    return false;
+}
+
+static void RememberLayout(int first)   // g_Lock held; first = number of cues before our slots
+{
+    g_Layout.clear();
+    for (int i = 0; i < first; i++) g_Layout.push_back(*(DWORD*)(g_CueTable + 20 * i));
+    g_LayoutId = LayoutId(g_Layout);
+    std::vector<DWORD> known;
+    if (g_LayoutPath.empty() || ReadLayout(g_LayoutId, known)) return;
+    bool isNew = GetFileAttributesW(g_LayoutPath.c_str()) == INVALID_FILE_ATTRIBUTES;
+    FILE* f = _wfopen(g_LayoutPath.c_str(), L"ab");
+    if (!f) { Log("couldn't write %s", Narrow(g_LayoutPath).c_str()); return; }
+    if (isNew) fputs("# UserTrackPlayer: the radio tracks of the game and other mods, for the playlists in the saves. Keep this file.", f);
+    fprintf(f, "\r\n%08lX %zu", g_LayoutId, g_Layout.size());
+    for (DWORD v : g_Layout) fprintf(f, " %08lX", v);
+    fputs("\r\n", f);
+    bool ok = !ferror(f);
+    if (fclose(f) || !ok) Log("couldn't write %s", Narrow(g_LayoutPath).c_str());
+    else Log("radio tracks before ours: %d, new list %08lX in layouts.txt", first, g_LayoutId);
+}
+
+static void __cdecl ListSave(short* list)
+{
+    ((void(__cdecl*)(short*))FN_LIST_SAVE)(list);
+    std::lock_guard<std::mutex> l(g_Lock);
+    int n = 0;
+    while (n < LIST_MAX && list[n] != -1) n++;
+    if (!n || n + 1 + TAG_WORDS > LIST_MAX || !g_LayoutId) return;
+    WORD* tag = (WORD*)list + n + 1;
+    tag[0] = TAG_1;
+    tag[1] = TAG_2;
+    tag[2] = (WORD)g_Layout.size();
+    tag[3] = (WORD)g_LayoutId;
+    tag[4] = (WORD)(g_LayoutId >> 16);
+}
+
+static void __cdecl ListLoad(const short* list)
+{
+    std::vector<short> now;
+    {
+        std::lock_guard<std::mutex> l(g_Lock);
+        int n = 0, moved = 0, dropped = 0;
+        while (n < LIST_MAX && list[n] != -1) n++;
+        const WORD* tag = (const WORD*)list + n + 1;
+        bool tagged = n && n + 1 + TAG_WORDS <= LIST_MAX && tag[0] == TAG_1 && tag[1] == TAG_2;
+        int first = tagged ? tag[2] : 0;
+        DWORD id = tagged ? tag[3] | (DWORD)tag[4] << 16 : 0;
+        bool other = tagged && g_LayoutId && (id != g_LayoutId || first != (int)g_Layout.size());
+        std::vector<DWORD> names;
+        bool known = other && ReadLayout(id, names) && (int)names.size() == first;
+        std::unordered_map<DWORD, int> cueOf;
+        if (known)
+            for (size_t i = 0; i < g_Layout.size(); i++) cueOf.emplace(g_Layout[i], (int)i);
+        int count = *(short*)CUE_COUNT;
+        for (int i = 0; i < n; i++)
+        {
+            int cue = list[i], to = cue;
+            if (other && cue >= first)
+                to = cue - first < g_CuesRegistered ? g_CueIndex[cue - first] : -1;
+            else if (known && cue >= 0)
+            {
+                auto it = cueOf.find(names[cue]);
+                to = it != cueOf.end() ? it->second : -1;
+            }
+            else if (other && cue >= (int)g_Layout.size())
+                to = -1;   // a track of the game or another mod must not become one of ours
+            if (to < 0 || to >= count) { dropped++; continue; }   // the game would write outside its cue table
+            moved += to != cue;
+            now.push_back((short)to);
+        }
+        if (other)
+            Log("playlist: %d tracks, saved with other radio mods (%08lX%s): %d renumbered, %d not there any more", n, id,
+                known ? "" : ", not in layouts.txt", moved, dropped);
+        else if (dropped)
+            Log("playlist: %d of %d tracks aren't there any more", dropped, n);
+    }
+    now.push_back(-1);
+    ((void(__cdecl*)(const short*))FN_LIST_LOAD)(now.data());
+}
+
 static std::vector<int> g_Gone;   // records of stations a scan took away (game thread)
 
 static void ApplyStations()   // g_Lock held, game thread
@@ -970,6 +1102,7 @@ static void __cdecl RadioInitTail()
             *(DWORD*)(g_CueTable + 20 * idx + 8) = (DWORD)g_ZeroExtra;
             g_CuesRegistered = s + 1;
         }
+        RememberLayout(g_FirstCue >= 0 ? g_FirstCue : before);
         ApplyLengths();
         MakeStations();
         ApplyStations();
@@ -2164,6 +2297,12 @@ static void Install(HMODULE mod)
         Log("  switched-off stations: %s (%zu)", g_OffKnown ? "own list" : "no own list yet, taken over from the first save", g_OffDirs.size());
     }
     else Log("  switched-off stations: game code not as expected, they stay in the save (16 at most)");
+    if (isCall(CALL_LIST_SAVE, FN_LIST_SAVE) && isCall(CALL_LIST_LOAD, FN_LIST_LOAD))
+    {
+        callTo(CALL_LIST_SAVE, FN_LIST_SAVE, (void*)ListSave, "playlist, save");
+        callTo(CALL_LIST_LOAD, FN_LIST_LOAD, (void*)ListLoad, "playlist, load");
+    }
+    else Log("  playlist: game code not as expected, other radio mods can mix up saved playlists");
     StartScan(false);
 }
 

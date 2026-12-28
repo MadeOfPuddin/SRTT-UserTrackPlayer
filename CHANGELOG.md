@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.1 (2026-12-28)
+
+Updating from 1.1.0: only `UserTrackPlayer.asi` has changed.
+
+- **The Mixtape playlist keeps the right tracks** when you add or remove other
+  radio mods. Tracks of a removed mod leave the playlist. This works for saves
+  made with this version: load and save older ones once before you change radio
+  mods. A playlist that is mixed up already stays that way.
+- Playlist entries that no longer exist are left out when a save is loaded.
+  Before, the game could write outside its list of tracks.
+
 ## 1.1.0 (2026-12-28)
 
 Updating from an older version: copy in both files of the mod again,

@@ -62,8 +62,8 @@ with more than 200 tracks opens as a list of groups of 100 tracks. **Page Up** a
 **Page Down** (L1 / R1 or LB / RB on a controller) jump a page.
 
 The folders are read when the game starts. To read them again while playing,
-press **R** (keyboard) or **Y** (controller) in the phone's radio station menu
-or in the Mixtape's station list.
+press **R** (**Y** or **Triangle** on a controller) in the phone's radio station
+menu or in the Mixtape's station list.
 
 Names come from the files' tags, shown as ARTIST - TITLE. Files without tags
 show the file name.
@@ -158,10 +158,12 @@ press changes the station as usual. Skipping is off in RADIO mode.
   the game takes them for formatting codes.
 - After you delete a track, it leaves the playlist the next time you close the
   Mixtape. Until then the radio plays a second of silence in its place.
-- Mods that add or remove other radio stations can mix up the saved Mixtape
-  playlist. Check it after changing such mods.
-- Keep `UserTrackPlayer\slots.txt`. It holds the place of each track, which
-  the saved playlist depends on.
+- The Mixtape playlist stays right when you add or remove other radio mods, but
+  only in saves made with version 1.1.1 or newer. Load and save older ones once
+  before you change such mods. A playlist with more than 506 tracks can still
+  get mixed up.
+- Keep `UserTrackPlayer\slots.txt` and `UserTrackPlayer\layouts.txt`. The saved
+  playlists depend on them.
 
 ## Troubleshooting
 
